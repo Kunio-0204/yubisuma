@@ -1,0 +1,78 @@
+import { useEffect, useState } from 'react'
+import { Routes, Route, Navigate } from 'react-router-dom'
+import { socket } from './lib/socket'
+import ErrorBoundary from './components/ErrorBoundary'
+import MainLayout from './components/layout/MainLayout'
+import HomeScreen from './pages/HomeScreen'
+import OnlineModeScreen from './pages/OnlineModeScreen'
+import LobbyScreen from './pages/LobbyScreen'
+import GamePlayScreen from './pages/GamePlayScreen'
+import OnlinePlayScreen from './pages/OnlinePlayScreen'
+import LocalPlayScreen from './pages/LocalPlayScreen'
+import MyPageScreen from './pages/MyPageScreen'
+import { WifiOff } from 'lucide-react'
+import './App.css'
+
+function App() {
+  const [isDisconnected, setIsDisconnected] = useState(false)
+
+  useEffect(() => {
+    function onConnect() {
+      console.log(`🟢 サーバーに接続しました (ID: ${socket.id})`)
+      setIsDisconnected(false)
+    }
+
+    function onDisconnect(reason) {
+      console.log(`🔴 サーバーから切断されました (理由: ${reason})`)
+      setIsDisconnected(true)
+    }
+
+    function onConnectError(error) {
+      console.warn(`⚠️ サーバー接続エラー:`, error)
+      setIsDisconnected(true)
+    }
+
+    socket.on('connect', onConnect)
+    socket.on('disconnect', onDisconnect)
+    socket.on('connect_error', onConnectError)
+
+    if (socket.connected) {
+      setIsDisconnected(false)
+    } else {
+      setIsDisconnected(true)
+    }
+
+    return () => {
+      socket.off('connect', onConnect)
+      socket.off('disconnect', onDisconnect)
+      socket.off('connect_error', onConnectError)
+    }
+  }, [])
+
+  return (
+    <ErrorBoundary>
+      {isDisconnected && (
+        <div className="global-network-banner fade-in">
+          <WifiOff size={16} />
+          <span>サーバーとの接続が切れました。再接続中...</span>
+        </div>
+      )}
+
+      <Routes>
+        <Route element={<MainLayout />}>
+          <Route path="/" element={<Navigate to="/home" replace />} />
+          <Route path="/home" element={<HomeScreen />} />
+          <Route path="/online/mode" element={<OnlineModeScreen />} />
+          <Route path="/online/lobby" element={<LobbyScreen />} />
+          <Route path="/play/cpu" element={<GamePlayScreen />} />
+          <Route path="/play/online" element={<OnlinePlayScreen />} />
+          <Route path="/play/local" element={<LocalPlayScreen />} />
+          <Route path="/mypage" element={<MyPageScreen />} />
+          <Route path="*" element={<Navigate to="/home" replace />} />
+        </Route>
+      </Routes>
+    </ErrorBoundary>
+  )
+}
+
+export default App

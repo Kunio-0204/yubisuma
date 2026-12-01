@@ -1,0 +1,24 @@
+export const getPlayerId = () => {
+  let playerId = sessionStorage.getItem('yubisuma_player_id')
+  if (!playerId) {
+    playerId = 'p_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now()
+    sessionStorage.setItem('yubisuma_player_id', playerId)
+  }
+  return playerId
+}
+
+export const getCurrentRoomId = () => {
+  return sessionStorage.getItem('yubisuma_current_room_id') || ''
+}
+
+export const setCurrentRoomId = (roomId) => {
+  if (roomId) {
+    sessionStorage.setItem('yubisuma_current_room_id', roomId)
+  } else {
+    sessionStorage.removeItem('yubisuma_current_room_id')
+  }
+}
+
+export const clearCurrentRoomId = () => {
+  sessionStorage.removeItem('yubisuma_current_room_id')
+}
