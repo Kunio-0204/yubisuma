@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { socket } from './lib/socket'
+import { getPlayerId, getCurrentRoomId } from './lib/player'
 import ErrorBoundary from './components/ErrorBoundary'
 import MainLayout from './components/layout/MainLayout'
 import HomeScreen from './pages/HomeScreen'
@@ -20,6 +21,15 @@ function App() {
     function onConnect() {
       console.log(`🟢 サーバーに接続しました (ID: ${socket.id})`)
       setIsDisconnected(false)
+
+      const savedRoomId = getCurrentRoomId()
+      if (savedRoomId) {
+        console.log('🔄 自動再接続検出: rejoin_room を試行します [', savedRoomId, ']')
+        socket.emit('rejoin_room', {
+          roomId: savedRoomId,
+          playerId: getPlayerId(),
+        })
+      }
     }
 
     function onDisconnect(reason) {

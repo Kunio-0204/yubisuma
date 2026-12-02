@@ -175,21 +175,21 @@ function leaveAllRooms(socketId: string, explicitLeave = false) {
         }
       } else {
         if (room.gameState === 'playing' || room.gameState === 'deciding_turn') {
-          console.log(`[Socket.io] ⏳ プレイヤー ${targetPlayerId} が一時切断。15秒間の猶予タイマーを開始します [${roomId}]`)
+          console.log(`[Socket.io] ⏳ プレイヤー ${targetPlayerId} が一時切断。20秒間の猶予タイマーを開始します [${roomId}]`)
 
           io.to(roomId).emit('opponent_reconnecting', {
             playerId: targetPlayerId,
-            message: '相手が再接続中です...（最大15秒待機）',
+            message: '相手が切断しました。復帰を待っています（最大20秒）...',
           })
 
           if (!room.disconnectTimer) {
             room.disconnectTimer = setTimeout(() => {
-              console.log(`[Socket.io] ⏰ 15秒経過: プレイヤー ${targetPlayerId} は復帰しませんでした。対戦を終了します [${roomId}]`)
+              console.log(`[Socket.io] ⏰ 20秒経過: プレイヤー ${targetPlayerId} は復帰しませんでした。対戦を終了します [${roomId}]`)
               io.to(roomId).emit('opponent_disconnected', {
                 message: '対戦相手が復帰しなかったため対戦を終了します。',
               })
               rooms.delete(roomId)
-            }, 15000)
+            }, 20000)
           }
         } else {
           room.players = room.players.filter((id) => id !== targetPlayerId)
