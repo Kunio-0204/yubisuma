@@ -35,7 +35,7 @@ function HomeScreen() {
     <div className="screen home-screen">
       <div className="home-hero">
         <img
-          src="/img/issenode.jpg"
+          src="/img/issenode.png"
           className="hero-logo"
           alt="いっせーのーで"
           onError={(e) => { e.target.style.display = 'none' }}

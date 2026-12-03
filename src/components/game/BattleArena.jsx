@@ -1,24 +1,28 @@
 function BattleArena({ state }) {
   const {
     myPlayerId,
-    playerStates,
+    playerStates = [],
     currentTurnPlayerId,
     animPhase,
     currentCall,
     message,
     subMessage,
-    opponentReadyMap,
-    rankings,
+    opponentReadyMap = {},
+    rankings = [],
+    turnActions = {},
   } = state
 
   // 自分以外のプレイヤーを取得
   const opponents = playerStates.filter((p) => p.playerId !== myPlayerId)
   const myState = playerStates.find((p) => p.playerId === myPlayerId) || {
+    playerId: myPlayerId,
+    playerName: '自分',
     hands: { left: true, right: true },
     status: 'active',
   }
 
   const isMyTurn = currentTurnPlayerId === myPlayerId
+  const isRevealPhase = animPhase === 'call_number' || animPhase === 'show_hands'
 
   // プレイヤーごとの表示バッジ・ステータス判定
   const getPlayerBadge = (pId) => {
@@ -40,6 +44,8 @@ function BattleArena({ state }) {
     return opponentReadyMap[pId] || false
   }
 
+  const myAction = turnActions[myPlayerId] ?? myState.selectedAction ?? state.playerSelectedAction
+
   return (
     <div className={`battle-arena layout-${opponents.length + 1}p`}>
       {/* 相手プレイヤーエリア（人数によって配置が変化） */}
@@ -48,6 +54,8 @@ function BattleArena({ state }) {
           const isOpParent = currentTurnPlayerId === op.playerId
           const isOpFinished = op.status === 'finished'
           const isOpDropped = op.status === 'dropped'
+          const opAction = turnActions[op.playerId] ?? op.selectedAction
+          const opLabel = op.playerName || `対戦相手 ${idx + 1}`
 
           return (
             <div
@@ -58,7 +66,7 @@ function BattleArena({ state }) {
             >
               <div className="section-header-row">
                 <span className="section-label">
-                  対戦相手 {idx + 1} ({ (op.hands.left ? 1 : 0) + (op.hands.right ? 1 : 0) }本)
+                  {opLabel} ({ (op.hands.left ? 1 : 0) + (op.hands.right ? 1 : 0) }本)
                 </span>
                 {getPlayerBadge(op.playerId)}
                 {isReady(op.playerId) && animPhase === 'none' && !isOpFinished && (
@@ -69,10 +77,11 @@ function BattleArena({ state }) {
               </div>
 
               <div className="hands-row">
+                {/* プレイヤーから見て左側に「相手の右手(right)」を配置 */}
                 {op.hands.right && (
                   <img
                     src={`/img/enemy_right_${
-                      (animPhase === 'call_number' || animPhase === 'show_hands') && op.selectedAction && op.selectedAction !== 'none'
+                      isRevealPhase && (opAction === 'right' || opAction === 'both')
                         ? 'up'
                         : 'down'
                     }.png`}
@@ -80,10 +89,11 @@ function BattleArena({ state }) {
                     alt="相手の右手"
                   />
                 )}
+                {/* プレイヤーから見て右側に「相手の左手(left)」を配置 */}
                 {op.hands.left && (
                   <img
                     src={`/img/enemy_left_${
-                      (animPhase === 'call_number' || animPhase === 'show_hands') && op.selectedAction && op.selectedAction !== 'none'
+                      isRevealPhase && (opAction === 'left' || opAction === 'both')
                         ? 'up'
                         : 'down'
                     }.png`}
@@ -137,7 +147,7 @@ function BattleArena({ state }) {
       >
         <div className="section-header-row">
           <span className="section-label">
-            自分 ({ (myState.hands.left ? 1 : 0) + (myState.hands.right ? 1 : 0) }本)
+            {myState.playerName ? `${myState.playerName} (あなた)` : '自分'} ({ (myState.hands.left ? 1 : 0) + (myState.hands.right ? 1 : 0) }本)
           </span>
           {getPlayerBadge(myPlayerId)}
         </div>
@@ -146,7 +156,7 @@ function BattleArena({ state }) {
           {myState.hands.left && (
             <img
               src={`/img/player_left_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') && state.playerSelectedAction && state.playerSelectedAction !== 'none'
+                isRevealPhase && (myAction === 'left' || myAction === 'both')
                   ? 'up'
                   : 'down'
               }.png`}
@@ -157,7 +167,7 @@ function BattleArena({ state }) {
           {myState.hands.right && (
             <img
               src={`/img/player_right_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') && state.playerSelectedAction && state.playerSelectedAction !== 'none'
+                isRevealPhase && (myAction === 'right' || myAction === 'both')
                   ? 'up'
                   : 'down'
               }.png`}

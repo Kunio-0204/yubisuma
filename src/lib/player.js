@@ -7,6 +7,21 @@ export const getPlayerId = () => {
   return playerId
 }
 
+export const getPlayerName = () => {
+  const saved = localStorage.getItem('yubisuma_player_name')
+  if (saved && saved.trim()) {
+    return saved.trim()
+  }
+  return 'プレイヤー1'
+}
+
+export const setPlayerName = (name) => {
+  const trimmed = typeof name === 'string' ? name.trim() : ''
+  if (trimmed) {
+    localStorage.setItem('yubisuma_player_name', trimmed)
+  }
+}
+
 export const getCurrentRoomId = () => {
   return sessionStorage.getItem('yubisuma_current_room_id') || ''
 }

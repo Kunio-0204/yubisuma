@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { socket } from './lib/socket'
-import { getPlayerId, getCurrentRoomId } from './lib/player'
+import { getPlayerId, getPlayerName, getCurrentRoomId } from './lib/player'
 import ErrorBoundary from './components/ErrorBoundary'
 import MainLayout from './components/layout/MainLayout'
 import HomeScreen from './pages/HomeScreen'
@@ -28,6 +28,7 @@ function App() {
         socket.emit('rejoin_room', {
           roomId: savedRoomId,
           playerId: getPlayerId(),
+          playerName: getPlayerName(),
         })
       }
     }

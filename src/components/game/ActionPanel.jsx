@@ -2,11 +2,11 @@ function ActionPanel({ state, actions }) {
   const {
     myPlayerId,
     currentTurnPlayerId,
-    totalActiveFingers,
+    totalActiveFingers = 0,
     playerSelectedCall,
     playerSelectedAction,
     playerSubmittedAction,
-    myState,
+    myState = { hands: { left: true, right: true }, status: 'active' },
     animPhase,
   } = state
 
@@ -17,6 +17,18 @@ function ActionPanel({ state, actions }) {
   } = actions
 
   if (animPhase !== 'none') return null
+
+  if (myState.status !== 'active') {
+    return (
+      <div className="controls compact-controls fade-in">
+        <div className="submitted-status compact-status">
+          <span className="submitted-text">
+            {myState.status === 'finished' ? '上がり済み！ 他のプレイヤーを観戦しています...' : '脱落しました。観戦中...'}
+          </span>
+        </div>
+      </div>
+    )
+  }
 
   if (playerSubmittedAction) {
     return (

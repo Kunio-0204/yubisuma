@@ -15,11 +15,12 @@ function MainLayout() {
   const path = location.pathname
 
   const showBottomNav = path === '/home' || path === '/mypage'
+  const showBackButton = path !== '/play/online' && path !== '/play/cpu'
   const headerTitle = ROUTE_TITLES[path] || ''
 
   return (
     <div className="app-shell">
-      {!showBottomNav && <Header title={headerTitle} />}
+      {!showBottomNav && <Header title={headerTitle} showBackButton={showBackButton} />}
 
       <main className={`app-content ${!showBottomNav ? 'with-header' : 'with-bottom-nav'}`}>
         <Outlet />

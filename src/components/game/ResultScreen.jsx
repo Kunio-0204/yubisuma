@@ -1,31 +1,41 @@
 import { useNavigate } from 'react-router-dom'
-import { RotateCcw, Home, Sparkles, UserX, Trophy } from 'lucide-react'
+import { RotateCcw, Home, Sparkles, UserX } from 'lucide-react'
 import { socket } from '../../lib/socket'
+import { clearCurrentRoomId } from '../../lib/player'
 
 function ResultScreen({ state, onRestart }) {
   const navigate = useNavigate()
   const {
     myPlayerId,
-    rankings,
-    rematchRequested,
-    opponentRematchRequested,
-    opponentLeft,
-    myScore,
-    scores,
+    playerStates = [],
+    rankings = [],
+    rematchRequested = false,
+    opponentRematchRequested = false,
+    opponentLeft = false,
+    myScore = 0,
+    scores = {},
   } = state
 
   const handleHomeClick = () => {
     socket.emit('leave_room')
+    clearCurrentRoomId()
     navigate('/home')
   }
 
   const myRankEntry = rankings.find((r) => r.playerId === myPlayerId)
-  const isMyWin = myRankEntry?.rank === 1
+  const isMyWin = myRankEntry ? myRankEntry.rank === 1 : state.winner === 'player'
+
+  const resolveDisplayName = (entry) => {
+    if (entry.playerName) return entry.playerName
+    const ps = playerStates.find((p) => p.playerId === entry.playerId)
+    if (ps?.playerName) return ps.playerName
+    return 'プレイヤー'
+  }
 
   return (
     <div className="screen clear-screen">
       <h1 className={`clear-title ${isMyWin ? 'text-win' : 'text-lose'}`}>
-        {isMyWin ? 'VICTORY! 🎉' : `第 ${myRankEntry?.rank || rankings.length} 位`}
+        {isMyWin ? 'VICTORY! 🎉' : `第 ${myRankEntry?.rank || rankings.length || 2} 位`}
       </h1>
       <p className="clear-message">
         {isMyWin
@@ -34,29 +44,32 @@ function ResultScreen({ state, onRestart }) {
       </p>
 
       {/* ランキング一覧表示 */}
-      <div className="rankings-box fade-in">
-        <h3><span>最終順位ランキング</span></h3>
-        <ul className="rankings-list">
-          {rankings.map((entry) => {
-            const isMe = entry.playerId === myPlayerId
-            return (
-              <li key={entry.playerId} className={`ranking-item ${isMe ? 'ranking-me' : ''}`}>
-                <div className="ranking-left">
-                  <span className="rank-badge">
-                    {entry.rank === 1 ? '👑 1位' : `${entry.rank}位`}
+      {rankings.length > 0 && (
+        <div className="rankings-box fade-in">
+          <h3><span>最終順位ランキング</span></h3>
+          <ul className="rankings-list">
+            {rankings.map((entry) => {
+              const isMe = entry.playerId === myPlayerId
+              const displayName = resolveDisplayName(entry)
+              return (
+                <li key={entry.playerId} className={`ranking-item ${isMe ? 'ranking-me' : ''}`}>
+                  <div className="ranking-left">
+                    <span className="rank-badge">
+                      {entry.rank === 1 ? '👑 1位' : `${entry.rank}位`}
+                    </span>
+                    <span className="rank-player-id">
+                      {isMe ? `${displayName} (あなた)` : displayName}
+                    </span>
+                  </div>
+                  <span className="rank-reason">
+                    {entry.reason === 'finished' ? 'クリア' : '脱落'}
                   </span>
-                  <span className="rank-player-id">
-                    {isMe ? '自分' : `プレイヤー (${entry.playerId.substring(0, 8)})`}
-                  </span>
-                </div>
-                <span className="rank-reason">
-                  {entry.reason === 'finished' ? 'クリア' : '脱落'}
-                </span>
-              </li>
-            )
-          })}
-        </ul>
-      </div>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
 
       {opponentLeft ? (
         <div className="opponent-left-badge fade-in">

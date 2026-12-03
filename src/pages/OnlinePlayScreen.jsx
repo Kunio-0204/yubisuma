@@ -29,7 +29,7 @@ function OnlinePlayScreen() {
           <div className="disconnect-modal" style={{ borderColor: '#f5a623' }}>
             <RefreshCw size={40} className="pulse-icon" color="#f5a623" />
             <h3><span>相手が再接続中です...</span></h3>
-            <p className="sub-text"><span>最大20秒間待機しています</span></p>
+            <p className="sub-text"><span>{state.reconnectingMsg || '最大20秒間待機しています'}</span></p>
           </div>
         </div>
       )}

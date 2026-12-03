@@ -2,10 +2,11 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Plus, Key, Copy, Check, Users, RefreshCw, AlertCircle, Play } from 'lucide-react'
 import { socket } from '../lib/socket'
-import { getPlayerId, setCurrentRoomId } from '../lib/player'
+import { getPlayerId, getPlayerName, setCurrentRoomId, clearCurrentRoomId } from '../lib/player'
 
 function LobbyScreen() {
   const navigate = useNavigate()
+  const myId = getPlayerId()
   const [activeTab, setActiveTab] = useState('create') // 'create' | 'join'
   const [passcode, setPasscode] = useState('')
   const [inputPasscode, setInputPasscode] = useState('')
@@ -15,9 +16,11 @@ function LobbyScreen() {
 
   // プライベート合言葉ルームの参加者リスト
   const [roomPlayers, setRoomPlayers] = useState([])
+  const [roomPlayerStates, setRoomPlayerStates] = useState([])
   const [isHost, setIsHost] = useState(false)
 
   const timeoutRef = useRef(null)
+  const isMatchedRef = useRef(false)
 
   const clearResponseTimeout = () => {
     if (timeoutRef.current) {
@@ -35,44 +38,70 @@ function LobbyScreen() {
     }, 5000)
   }
 
+  // 画面離脱時（戻るボタン等で対戦開始せずに抜けた場合）のクリーンアップ
   useEffect(() => {
-    const myId = getPlayerId()
+    return () => {
+      if (!isMatchedRef.current) {
+        socket.emit('leave_room')
+        clearCurrentRoomId()
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const currentMyId = getPlayerId()
     if (activeTab === 'create' && !passcode) {
       startResponseTimeout()
-      socket.emit('create_room', { playerId: myId })
+      socket.emit('create_room', { playerId: currentMyId, playerName: getPlayerName() })
     }
 
-    function onRoomCreated({ roomId, players }) {
+    function onRoomCreated({ roomId, players, playerStates }) {
       clearResponseTimeout()
       setIsSubmitting(false)
       setPasscode(roomId)
-      setRoomPlayers(players || [myId])
+      setRoomPlayers(players || [currentMyId])
+      setRoomPlayerStates(playerStates || [])
       setIsHost(true)
       setErrorMessage('')
     }
 
-    function onRoomJoined({ roomId, players }) {
+    function onRoomJoined({ roomId, players, playerStates }) {
       clearResponseTimeout()
       setIsSubmitting(false)
       setPasscode(roomId)
       setRoomPlayers(players || [])
+      setRoomPlayerStates(playerStates || [])
       // 自分がホスト（先頭プレイヤー）かどうか
-      if (players && players[0] === myId) {
-        setIsHost(true)
-      }
+      const hostCheck = Boolean(players && players[0] === currentMyId)
+      setIsHost(hostCheck)
+      // 参加成功後は待機ビュー（参加者一覧＆開始待ち）へ切り替え
+      setActiveTab('create')
       setErrorMessage('')
     }
 
-    function onMatchFound({ roomId }) {
+    function onMatchFound(data) {
       clearResponseTimeout()
       setIsSubmitting(false)
-      console.log('🟢 プライベートマッチ開始！対戦画面へ移動します:', roomId)
-      setCurrentRoomId(roomId)
-      navigate('/play/online', { state: { roomId } })
+      isMatchedRef.current = true
+      console.log('🟢 プライベートマッチ開始！対戦画面へ移動します:', data.roomId)
+      setCurrentRoomId(data.roomId)
+      navigate('/play/online', {
+        state: {
+          roomId: data.roomId,
+          players: data.players || [],
+          playerStates: data.playerStates || [],
+        },
+      })
     }
 
-    function onOpponentLeft({ players }) {
-      if (players) setRoomPlayers(players)
+    function onOpponentLeft({ players, playerStates }) {
+      if (players) {
+        setRoomPlayers(players)
+        if (players[0] === currentMyId) {
+          setIsHost(true)
+        }
+      }
+      if (playerStates) setRoomPlayerStates(playerStates)
     }
 
     function onRoomError({ message }) {
@@ -107,14 +136,18 @@ function LobbyScreen() {
   const handleCreateNewCode = () => {
     setErrorMessage('')
     startResponseTimeout()
-    socket.emit('create_room', { playerId: getPlayerId() })
+    socket.emit('create_room', { playerId: getPlayerId(), playerName: getPlayerName() })
   }
 
   const handleJoinRoom = () => {
     if (inputPasscode.length !== 4 || isSubmitting) return
     setErrorMessage('')
     startResponseTimeout()
-    socket.emit('join_room', { roomId: inputPasscode, playerId: getPlayerId() })
+    socket.emit('join_room', {
+      roomId: inputPasscode,
+      playerId: getPlayerId(),
+      playerName: getPlayerName(),
+    })
   }
 
   const handleStartGame = () => {
@@ -127,9 +160,15 @@ function LobbyScreen() {
     setErrorMessage('')
     if (tab === 'create' && !passcode) {
       startResponseTimeout()
-      socket.emit('create_room', { playerId: getPlayerId() })
+      socket.emit('create_room', { playerId: getPlayerId(), playerName: getPlayerName() })
     }
   }
+
+  // 表示用の参加者リスト（playerStates優先、なければroomPlayersから補完）
+  const participantList =
+    roomPlayerStates.length > 0
+      ? roomPlayerStates
+      : roomPlayers.map((pId) => ({ playerId: pId, playerName: pId === myId ? getPlayerName() : 'プレイヤー' }))
 
   return (
     <div className="screen page-screen">
@@ -157,7 +196,7 @@ function LobbyScreen() {
 
       {activeTab === 'create' ? (
         <div className="lobby-content fade-in">
-          <h3 className="lobby-title">カスタム対戦ルームを作成</h3>
+          <h3 className="lobby-title">{isHost ? 'カスタム対戦ルームを作成' : 'カスタム対戦ルームに参加中'}</h3>
           <p className="lobby-desc">以下の合言葉を対戦相手に共有してください（最大4人）。</p>
 
           <div className="passcode-box">
@@ -170,19 +209,44 @@ function LobbyScreen() {
             </div>
           </div>
 
-          <button
-            className="btn btn-secondary-outline btn-sm mb-3"
-            onClick={handleCreateNewCode}
-            disabled={isSubmitting}
-          >
-            <RefreshCw size={14} className="icon-mr" />
-            新しい合言葉を発行
-          </button>
+          {isHost && (
+            <button
+              className="btn btn-secondary-outline btn-sm mb-3"
+              onClick={handleCreateNewCode}
+              disabled={isSubmitting}
+            >
+              <RefreshCw size={14} className="icon-mr" />
+              新しい合言葉を発行
+            </button>
+          )}
 
           <div className="lobby-status mb-4">
             <Users size={20} className="pulse-icon" />
             <span>参加者: <b>{roomPlayers.length}</b> / 4 人</span>
           </div>
+
+          {/* 参加者名一覧 */}
+          {participantList.length > 0 && (
+            <div className="rankings-box fade-in" style={{ width: '100%', maxWidth: '340px', marginBottom: '16px' }}>
+              <ul className="rankings-list">
+                {participantList.map((p, idx) => {
+                  const isMe = p.playerId === myId
+                  const isRoomHost = idx === 0
+                  return (
+                    <li key={p.playerId} className={`ranking-item ${isMe ? 'ranking-me' : ''}`}>
+                      <div className="ranking-left">
+                        <span className="rank-badge">{isRoomHost ? 'ホスト' : `参加者${idx + 1}`}</span>
+                        <span className="rank-player-id">
+                          {p.playerName || 'プレイヤー'}
+                          {isMe ? ' (あなた)' : ''}
+                        </span>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
 
           {/* ホスト用 開始ボタン */}
           {isHost ? (

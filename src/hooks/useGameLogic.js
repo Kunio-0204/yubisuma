@@ -1,4 +1,8 @@
-import { useState } from 'react'
+import { useState, useRef, useEffect } from 'react'
+import { getPlayerName } from '../lib/player'
+
+const MY_PLAYER_ID = 'local_player'
+const CPU_PLAYER_ID = 'cpu_opponent'
 
 /**
  * CPUの手とコール数を決定する処理
@@ -25,6 +29,8 @@ export const processCpuTurn = (enemyActiveHands, turn, totalHandsCount) => {
 }
 
 export const useGameLogic = () => {
+  const myPlayerName = getPlayerName()
+
   // 画面状態: 'start' | 'playing' | 'clear'
   const [gameState, setGameState] = useState('start')
 
@@ -55,11 +61,30 @@ export const useGameLogic = () => {
   // 勝者: 'player' | 'enemy' | null
   const [winner, setWinner] = useState(null)
 
+  // ランキング・連戦スコア（BattleArena / ResultScreen / PlayingScreen 共通形式）
+  const [rankings, setRankings] = useState([])
+  const [scores, setScores] = useState({ [MY_PLAYER_ID]: 0, [CPU_PLAYER_ID]: 0 })
+
   // 演出中の操作ブロックフラグ
   const [isWaiting, setIsWaiting] = useState(false)
 
   // 演出フェーズ: 'none' | 'isse_no_de' | 'call_number' | 'show_hands'
   const [animPhase, setAnimPhase] = useState('none')
+
+  const timerRefs = useRef([])
+
+  const clearAllTimers = () => {
+    timerRefs.current.forEach((t) => clearTimeout(t))
+    timerRefs.current = []
+  }
+
+  const addTimer = (timerId) => {
+    timerRefs.current.push(timerId)
+  }
+
+  useEffect(() => {
+    return () => clearAllTimers()
+  }, [])
 
   // アクティブな手の本数を計算するヘルパー
   const getHandCount = (hands) => {
@@ -70,8 +95,36 @@ export const useGameLogic = () => {
   const enemyHandsCount = getHandCount(enemyActiveHands)
   const totalHandsCount = playerHandsCount + enemyHandsCount
 
+  const currentTurnPlayerId = turn === 'player' ? MY_PLAYER_ID : CPU_PLAYER_ID
+
+  const playerStates = [
+    {
+      playerId: MY_PLAYER_ID,
+      playerName: myPlayerName,
+      hands: playerActiveHands,
+      selectedAction: playerAction,
+      status: playerHandsCount === 0 ? 'finished' : 'active',
+      isOnline: true,
+    },
+    {
+      playerId: CPU_PLAYER_ID,
+      playerName: 'CPU',
+      hands: enemyActiveHands,
+      selectedAction: enemyAction,
+      status: enemyHandsCount === 0 ? 'finished' : 'active',
+      isOnline: true,
+    },
+  ]
+
+  const myState = playerStates[0]
+  const turnActions = {
+    [MY_PLAYER_ID]: playerAction,
+    [CPU_PLAYER_ID]: enemyAction,
+  }
+
   // ゲームリセット（最初から始める）
   const handleStartGame = () => {
+    clearAllTimers()
     setPlayerActiveHands({ left: true, right: true })
     setEnemyActiveHands({ left: true, right: true })
     setPlayerAction('none')
@@ -80,6 +133,7 @@ export const useGameLogic = () => {
     setPlayerSelectedCall(null)
     setCurrentCall(0)
     setWinner(null)
+    setRankings([])
     setIsWaiting(false)
     setAnimPhase('none')
 
@@ -91,7 +145,7 @@ export const useGameLogic = () => {
     if (isPlayerFirst) {
       setMessage('自分のターン！ 予想数と指を選んで勝負！')
     } else {
-      setMessage('相手のターン！ 指をセットして待ち構えろ！')
+      setMessage('CPU のターン！ 指をセットして待ち構えろ！')
     }
     setSubMessage('')
     setGameState('playing')
@@ -134,18 +188,17 @@ export const useGameLogic = () => {
     setAnimPhase('isse_no_de')
 
     // STEP 2: 1.2秒後に予想数をドカンと巨大表示 ＆ 画像も完全に連動して指が上がる
-    setTimeout(() => {
+    const t1 = setTimeout(() => {
       setAnimPhase('call_number')
 
       // STEP 3: さらに1.0秒後に判定結果を表示
-      setTimeout(() => {
+      const t2 = setTimeout(() => {
         setAnimPhase('show_hands')
 
         if (isMatch) {
-          // 的中！対象の手を1つ減らす
+          // 的中！攻撃側の手を1つ減らす
           if (turn === 'player') {
-            let nextActive = { ...playerActiveHands }
-            // プレイヤー視点で左側（左親指）から消していく
+            const nextActive = { ...playerActiveHands }
             if (nextActive.left) {
               nextActive.left = false
             } else if (nextActive.right) {
@@ -155,18 +208,23 @@ export const useGameLogic = () => {
             const nextCount = getHandCount(nextActive)
 
             setMessage('お見事！')
-            setSubMessage('相手の手が1本減った！')
+            setSubMessage('自分の手が1本減った！')
 
             if (nextCount === 0) {
               setWinner('player')
-              setTimeout(() => {
+              setRankings([
+                { playerId: MY_PLAYER_ID, playerName: myPlayerName, rank: 1, reason: 'finished' },
+                { playerId: CPU_PLAYER_ID, playerName: 'CPU', rank: 2, reason: 'finished' },
+              ])
+              setScores((prev) => ({ ...prev, [MY_PLAYER_ID]: (prev[MY_PLAYER_ID] || 0) + 1 }))
+              const tWin = setTimeout(() => {
                 setGameState('clear')
               }, 2000)
+              addTimer(tWin)
               return
             }
           } else {
-            let nextActive = { ...enemyActiveHands }
-            // 左画面にある手（left）から優先的に消す
+            const nextActive = { ...enemyActiveHands }
             if (nextActive.left) {
               nextActive.left = false
             } else if (nextActive.right) {
@@ -175,14 +233,20 @@ export const useGameLogic = () => {
             setEnemyActiveHands(nextActive)
             const nextCount = getHandCount(nextActive)
 
-            setMessage('相手の的中！')
-            setSubMessage('自分の手が1本減った...')
+            setMessage('CPU の的中！')
+            setSubMessage('相手の手が1本減った…')
 
             if (nextCount === 0) {
               setWinner('enemy')
-              setTimeout(() => {
+              setRankings([
+                { playerId: CPU_PLAYER_ID, playerName: 'CPU', rank: 1, reason: 'finished' },
+                { playerId: MY_PLAYER_ID, playerName: myPlayerName, rank: 2, reason: 'finished' },
+              ])
+              setScores((prev) => ({ ...prev, [CPU_PLAYER_ID]: (prev[CPU_PLAYER_ID] || 0) + 1 }))
+              const tLose = setTimeout(() => {
                 setGameState('clear')
               }, 2000)
+              addTimer(tLose)
               return
             }
           }
@@ -192,7 +256,7 @@ export const useGameLogic = () => {
         }
 
         // STEP 4: 2.5秒後に次のターンへ
-        setTimeout(() => {
+        const t3 = setTimeout(() => {
           const nextTurnState = turn === 'player' ? 'enemy' : 'player'
           setTurn(nextTurnState)
           setAnimPhase('none')
@@ -204,41 +268,55 @@ export const useGameLogic = () => {
           if (nextTurnState === 'player') {
             setMessage('自分のターン！ 予想数と指を選んで勝負！')
           } else {
-            setMessage('相手のターン！ 指をセットして待ち構えろ！')
+            setMessage('CPU のターン！ 指をセットして待ち構えろ！')
           }
           setSubMessage('')
           setIsWaiting(false)
         }, 2500)
+        addTimer(t3)
 
       }, 1000)
+      addTimer(t2)
 
     }, 1200)
+    addTimer(t1)
   }
 
   const handleSelectAction = (action) => {
     if (isWaiting) return
-    if (turn === 'player') {
-      setPlayerSelectedAction(action)
-    } else {
-      startBattle(action, null)
-    }
+    setPlayerSelectedAction(action)
   }
 
   const handlePlayerSubmit = () => {
-    if (playerSelectedAction === null || playerSelectedCall === null) return
-    startBattle(playerSelectedAction, playerSelectedCall)
+    if (isWaiting || playerSelectedAction === null) return
+    if (turn === 'player' && playerSelectedCall === null) return
+    startBattle(playerSelectedAction, turn === 'player' ? playerSelectedCall : null)
   }
 
   return {
     state: {
       gameState,
       turn,
+      myPlayerId: MY_PLAYER_ID,
+      currentTurnPlayerId,
+      playerStates,
+      myState,
+      totalActiveFingers: totalHandsCount,
+      opponentReadyMap: {},
+      turnActions,
+      rankings,
+      scores,
+      myScore: scores[MY_PLAYER_ID] || 0,
       playerActiveHands,
       enemyActiveHands,
       playerAction,
       enemyAction,
       playerSelectedAction,
       playerSelectedCall,
+      playerSubmittedAction: false,
+      rematchRequested: false,
+      opponentRematchRequested: false,
+      opponentLeft: false,
       currentCall,
       message,
       subMessage,

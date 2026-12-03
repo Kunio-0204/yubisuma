@@ -2,7 +2,7 @@ function StartScreen({ onStartGame }) {
   return (
     <div className="screen start-screen">
       <img
-        src="/img/issenode.jpg"
+        src="/img/issenode.png"
         className="logo-img"
         alt="いっせーのーで"
         onError={(e) => { e.target.style.display = 'none' }}

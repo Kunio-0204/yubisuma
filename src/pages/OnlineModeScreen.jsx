@@ -1,13 +1,29 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Swords, Users, Key, X, Loader2 } from 'lucide-react'
 import { socket } from '../lib/socket'
-import { getPlayerId, setCurrentRoomId } from '../lib/player'
+import { getPlayerId, getPlayerName, setCurrentRoomId } from '../lib/player'
 
 function OnlineModeScreen() {
   const navigate = useNavigate()
   const [queuingMode, setQueuingMode] = useState(null) // '1v1' | '4p' | null
   const [queueStatus, setQueueStatus] = useState({ current: 0, target: 2 })
+
+  const queuingModeRef = useRef(null)
+  const isMatchedRef = useRef(false)
+
+  useEffect(() => {
+    queuingModeRef.current = queuingMode
+  }, [queuingMode])
+
+  // 画面離脱時（戻るボタン等）にキュー中であれば自動キャンセル
+  useEffect(() => {
+    return () => {
+      if (queuingModeRef.current && !isMatchedRef.current) {
+        socket.emit('leave_queue')
+      }
+    }
+  }, [])
 
   useEffect(() => {
     function onQueueStatus(data) {
@@ -19,8 +35,15 @@ function OnlineModeScreen() {
     function onMatchFound(data) {
       console.log('🟢 ランダムマッチ成立:', data)
       if (data.roomId) {
+        isMatchedRef.current = true
         setCurrentRoomId(data.roomId)
-        navigate('/play/online', { state: { roomId: data.roomId } })
+        navigate('/play/online', {
+          state: {
+            roomId: data.roomId,
+            players: data.players || [],
+            playerStates: data.playerStates || [],
+          },
+        })
       }
     }
 
@@ -36,13 +59,14 @@ function OnlineModeScreen() {
   }, [queuingMode, navigate])
 
   const handleStartQueue = (mode) => {
+    isMatchedRef.current = false
     setQueuingMode(mode)
     setQueueStatus({ current: 1, target: mode === '1v1' ? 2 : 4 })
-    const playerId = getPlayerId()
+    const payload = { playerId: getPlayerId(), playerName: getPlayerName() }
     if (mode === '1v1') {
-      socket.emit('join_queue_1v1', { playerId })
+      socket.emit('join_queue_1v1', payload)
     } else {
-      socket.emit('join_queue_4p', { playerId })
+      socket.emit('join_queue_4p', payload)
     }
   }
 

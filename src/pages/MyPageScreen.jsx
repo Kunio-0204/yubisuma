@@ -1,15 +1,11 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { User, Edit2, Check, Trophy, Flame, Target, Award } from 'lucide-react'
+import { getPlayerName, setPlayerName as savePlayerName } from '../lib/player'
 
 function MyPageScreen() {
-  const [playerName, setPlayerName] = useState('プレイヤー1')
+  const [playerName, setPlayerName] = useState(() => getPlayerName())
   const [isEditing, setIsEditing] = useState(false)
   const [tempName, setTempName] = useState('')
-
-  useEffect(() => {
-    const saved = localStorage.getItem('yubisuma_player_name')
-    if (saved) setPlayerName(saved)
-  }, [])
 
   const handleStartEdit = () => {
     setTempName(playerName)
@@ -17,9 +13,10 @@ function MyPageScreen() {
   }
 
   const handleSaveEdit = () => {
-    if (tempName.trim()) {
-      setPlayerName(tempName.trim())
-      localStorage.setItem('yubisuma_player_name', tempName.trim())
+    const trimmed = tempName.trim()
+    if (trimmed) {
+      setPlayerName(trimmed)
+      savePlayerName(trimmed)
     }
     setIsEditing(false)
   }

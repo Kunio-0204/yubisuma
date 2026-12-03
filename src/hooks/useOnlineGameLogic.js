@@ -1,13 +1,21 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { socket } from '../lib/socket'
-import { getPlayerId, getCurrentRoomId, setCurrentRoomId, clearCurrentRoomId } from '../lib/player'
+import { getPlayerId, getPlayerName, getCurrentRoomId, setCurrentRoomId, clearCurrentRoomId } from '../lib/player'
+
+const findPlayerName = (playerStatesList, playerId) => {
+  if (!playerId) return 'プレイヤー'
+  const found = playerStatesList?.find((p) => p.playerId === playerId)
+  return found?.playerName || 'プレイヤー'
+}
 
 export const useOnlineGameLogic = () => {
   const navigate = useNavigate()
   const location = useLocation()
 
   const initialRoomId = location.state?.roomId || getCurrentRoomId()
+  const initialPlayers = Array.isArray(location.state?.players) ? location.state.players : []
+  const initialPlayerStates = Array.isArray(location.state?.playerStates) ? location.state.playerStates : []
 
   // 画面状態: 'deciding_turn' | 'playing' | 'game_over'
   const [gameState, setGameState] = useState('deciding_turn')
@@ -15,8 +23,8 @@ export const useOnlineGameLogic = () => {
 
   // プレイヤー管理
   const [myPlayerId, setMyPlayerId] = useState(getPlayerId())
-  const [players, setPlayers] = useState([])
-  const [playerStates, setPlayerStates] = useState([])
+  const [players, setPlayers] = useState(initialPlayers)
+  const [playerStates, setPlayerStates] = useState(initialPlayerStates)
   const [turnOrder, setTurnOrder] = useState([])
   const [currentTurnPlayerId, setCurrentTurnPlayerId] = useState('')
   const [rankings, setRankings] = useState([])
@@ -36,6 +44,7 @@ export const useOnlineGameLogic = () => {
   const [playerSelectedCall, setPlayerSelectedCall] = useState(null)
   const [playerSubmittedAction, setPlayerSubmittedAction] = useState(false)
   const [opponentReadyMap, setOpponentReadyMap] = useState({}) // pId -> boolean
+  const [turnActions, setTurnActions] = useState({}) // 演出表示用: pId -> 'none'|'left'|'right'|'both'|null
 
   // 切断・再接続
   const [isOpponentReconnecting, setIsOpponentReconnecting] = useState(false)
@@ -55,6 +64,11 @@ export const useOnlineGameLogic = () => {
   const [isWaiting, setIsWaiting] = useState(false)
 
   const timerRefs = useRef([])
+  const playerStatesRef = useRef(initialPlayerStates)
+
+  useEffect(() => {
+    playerStatesRef.current = playerStates
+  }, [playerStates])
 
   const clearAllTimers = () => {
     timerRefs.current.forEach((t) => clearTimeout(t))
@@ -74,6 +88,8 @@ export const useOnlineGameLogic = () => {
 
   // 自分のPlayerStateを取得
   const myState = playerStates.find((p) => p.playerId === myPlayerId) || {
+    playerId: myPlayerId,
+    playerName: getPlayerName(),
     hands: { left: true, right: true },
     status: 'active',
   }
@@ -87,7 +103,7 @@ export const useOnlineGameLogic = () => {
     return sum
   }, 0)
 
-  // 直アクセス・リロード復帰の判定
+  // 直アクセス・リロード復帰・playerStates欠落時の自動同期判定
   useEffect(() => {
     const activeRoomId = initialRoomId || getCurrentRoomId()
 
@@ -101,13 +117,15 @@ export const useOnlineGameLogic = () => {
     setCurrentRoomId(activeRoomId)
     setRoomId(activeRoomId)
 
-    if (!location.state?.roomId) {
-      console.log('🔄 リロード検知: ルーム復帰を送信します [', activeRoomId, ']')
+    if (!location.state?.roomId || initialPlayerStates.length === 0) {
+      console.log('🔄 状態同期/リロード復帰: rejoin_room を送信します [', activeRoomId, ']')
       socket.emit('rejoin_room', {
         roomId: activeRoomId,
         playerId: getPlayerId(),
+        playerName: getPlayerName(),
       })
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialRoomId, location.state, navigate])
 
   useEffect(() => {
@@ -132,16 +150,33 @@ export const useOnlineGameLogic = () => {
         setCurrentRoomId(data.roomId)
       }
       updateScores(data.scores)
+      const nextStates = data.playerStates || playerStatesRef.current
       if (data.playerStates) setPlayerStates(data.playerStates)
       if (data.turnOrder) setTurnOrder(data.turnOrder)
       if (data.currentTurnPlayerId) setCurrentTurnPlayerId(data.currentTurnPlayerId)
       if (data.gameState) setGameState(data.gameState)
       if (data.rankings) setRankings(data.rankings)
 
-      const myCurrentState = data.playerStates?.find((p) => p.playerId === myId)
-      if (myCurrentState && myCurrentState.selectedAction !== null) {
-        setPlayerSubmittedAction(true)
-        setIsWaiting(true)
+      const myCurrentState = nextStates?.find((p) => p.playerId === myId)
+      if (myCurrentState) {
+        if (myCurrentState.preference !== null) {
+          setTurnPreference(myCurrentState.preference)
+          setPreferenceSubmitted(true)
+        }
+        if (myCurrentState.selectedAction !== null) {
+          setPlayerSelectedAction(myCurrentState.selectedAction)
+          setPlayerSubmittedAction(true)
+          setIsWaiting(true)
+        }
+      }
+
+      if (data.gameState === 'playing' && data.currentTurnPlayerId) {
+        if (data.currentTurnPlayerId === myId) {
+          setMessage('自分のターン！ 予想数と指を選んで勝負！')
+        } else {
+          const parentName = findPlayerName(nextStates, data.currentTurnPlayerId)
+          setMessage(`親 (${parentName}) のターンです。`)
+        }
       }
     }
 
@@ -184,12 +219,14 @@ export const useOnlineGameLogic = () => {
       updateScores(data.scores)
       if (data.turnOrder) setTurnOrder(data.turnOrder)
       if (data.currentTurnPlayerId) setCurrentTurnPlayerId(data.currentTurnPlayerId)
+      const nextStates = data.players || playerStatesRef.current
       if (data.players) setPlayerStates(data.players)
 
       setPlayerSelectedAction(null)
       setPlayerSelectedCall(null)
       setPlayerSubmittedAction(false)
       setOpponentReadyMap({})
+      setTurnActions({})
       setOpponentLeft(false)
       setIsOpponentReconnecting(false)
       setRematchRequested(false)
@@ -204,7 +241,8 @@ export const useOnlineGameLogic = () => {
       if (isMyTurn) {
         setMessage('自分のターン！ 予想数と指を選んで勝負！')
       } else {
-        setMessage(`親 (${data.currentTurnPlayerId}) のターンを待っています...`)
+        const parentName = findPlayerName(nextStates, data.currentTurnPlayerId)
+        setMessage(`親 (${parentName}) のターンを待っています...`)
       }
       setSubMessage('')
       setGameState('playing')
@@ -220,12 +258,34 @@ export const useOnlineGameLogic = () => {
       setOpponentReadyMap((prev) => ({ ...prev, [playerId]: true }))
     }
 
+    function onRematchWaiting() {
+      setOpponentRematchRequested(true)
+    }
+
+    function onOpponentLeft(data) {
+      setOpponentLeft(true)
+      if (data?.playerStates) setPlayerStates(data.playerStates)
+      if (data?.message) setSubMessage(data.message)
+    }
+
+    function onActionError({ message: msg }) {
+      setPlayerSubmittedAction(false)
+      setIsWaiting(false)
+      setSubMessage(msg || '無効な操作です。もう一度選択してください。')
+    }
+
     function onTurnResult(data) {
       setOpponentReadyMap({})
       updateScores(data.scores)
-      if (data.playerStates) setPlayerStates(data.playerStates)
-      if (data.rankings) setRankings(data.rankings)
-      if (data.nextTurnPlayerId) setCurrentTurnPlayerId(data.nextTurnPlayerId)
+
+      // 演出用にリセット前の各プレイヤーのアクションを保存（handsはまだ減らさない）
+      const resolvedActions = data.turnActions
+        ? { ...data.turnActions }
+        : (data.playerStates || []).reduce((acc, p) => {
+            acc[p.playerId] = p.selectedAction
+            return acc
+          }, {})
+      setTurnActions(resolvedActions)
 
       setCurrentCall(data.currentCall)
       setIsWaiting(true)
@@ -237,9 +297,21 @@ export const useOnlineGameLogic = () => {
         const t2 = setTimeout(() => {
           setAnimPhase('show_hands')
 
+          // 結果表示タイミングで初めて減少後の hands・順位を反映
+          if (data.playerStates) setPlayerStates(data.playerStates)
+          if (data.rankings) setRankings(data.rankings)
+
+          const attackerName =
+            data.attackerPlayerName || findPlayerName(data.playerStates || playerStatesRef.current, data.attackerPlayerId)
+
           if (data.isMatch) {
-            setMessage('お見事！ 的中！')
-            setSubMessage(`合計は ${data.calculatedTotal} 本だった！`)
+            if (data.attackerPlayerId === myId) {
+              setMessage('お見事！ 的中！')
+              setSubMessage(`自分の手が1本減った！（合計 ${data.calculatedTotal} 本）`)
+            } else {
+              setMessage(`${attackerName} の的中！`)
+              setSubMessage(`${attackerName} の手が1本減った！（合計 ${data.calculatedTotal} 本）`)
+            }
           } else {
             setMessage('外れ！')
             setSubMessage(`合計は ${data.calculatedTotal} 本だった！`)
@@ -254,7 +326,9 @@ export const useOnlineGameLogic = () => {
           }
 
           const t3 = setTimeout(() => {
+            if (data.nextTurnPlayerId) setCurrentTurnPlayerId(data.nextTurnPlayerId)
             setAnimPhase('none')
+            setTurnActions({})
             setPlayerSelectedAction(null)
             setPlayerSelectedCall(null)
             setPlayerSubmittedAction(false)
@@ -264,7 +338,8 @@ export const useOnlineGameLogic = () => {
             if (isMyTurn) {
               setMessage('自分のターン！ 予想数と指を選んで勝負！')
             } else {
-              setMessage(`親 (${data.nextTurnPlayerId}) のターンです。`)
+              const nextParentName = findPlayerName(data.playerStates || playerStatesRef.current, data.nextTurnPlayerId)
+              setMessage(`親 (${nextParentName}) のターンです。`)
             }
             setSubMessage('')
             setIsWaiting(false)
@@ -314,6 +389,9 @@ export const useOnlineGameLogic = () => {
     socket.on('turn_preference_result', onTurnPreferenceResult)
     socket.on('game_start', onGameStart)
     socket.on('opponent_ready', onOpponentReady)
+    socket.on('rematch_waiting', onRematchWaiting)
+    socket.on('opponent_left', onOpponentLeft)
+    socket.on('action_error', onActionError)
     socket.on('turn_result', onTurnResult)
     socket.on('game_over_result', onGameOverResult)
     socket.on('player_dropped', onPlayerDropped)
@@ -330,6 +408,9 @@ export const useOnlineGameLogic = () => {
       socket.off('turn_preference_result', onTurnPreferenceResult)
       socket.off('game_start', onGameStart)
       socket.off('opponent_ready', onOpponentReady)
+      socket.off('rematch_waiting', onRematchWaiting)
+      socket.off('opponent_left', onOpponentLeft)
+      socket.off('action_error', onActionError)
       socket.off('turn_result', onTurnResult)
       socket.off('game_over_result', onGameOverResult)
       socket.off('player_dropped', onPlayerDropped)
@@ -398,6 +479,7 @@ export const useOnlineGameLogic = () => {
       playerSelectedCall,
       playerSubmittedAction,
       opponentReadyMap,
+      turnActions,
       isOpponentReconnecting,
       reconnectingMsg,
       opponentLeft,
