@@ -1,10 +1,13 @@
 import { useOnlineGameLogic } from '../hooks/useOnlineGameLogic'
 import PlayingScreen from '../components/game/PlayingScreen'
 import ResultScreen from '../components/game/ResultScreen'
-import { AlertTriangle, Swords, Shield, Users, CheckCircle2, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Users, CheckCircle2, RefreshCw, Trophy } from 'lucide-react'
 
 function OnlinePlayScreen() {
   const { state, actions } = useOnlineGameLogic()
+  const { playerStates, turnCutinMsg } = state
+
+  const numPlayers = playerStates.length > 0 ? playerStates.length : 2
 
   return (
     <div className="game-container">
@@ -26,17 +29,17 @@ function OnlinePlayScreen() {
           <div className="disconnect-modal" style={{ borderColor: '#f5a623' }}>
             <RefreshCw size={40} className="pulse-icon" color="#f5a623" />
             <h3><span>相手が再接続中です...</span></h3>
-            <p className="sub-text"><span>最大15秒待機しています</span></p>
+            <p className="sub-text"><span>最大20秒間待機しています</span></p>
           </div>
         </div>
       )}
 
-      {/* 先攻・後攻希望選択フェーズ (初期レンダリングチラつき防止) */}
+      {/* 順番決定フェーズ (2〜4人対応) */}
       {state.gameState === 'deciding_turn' && (
         <div className="screen page-screen center-content fade-in">
           <div className="preference-card">
-            <h2 className="preference-title"><span>対戦準備</span></h2>
-            <p className="preference-desc"><span>先攻・後攻の希望を選択してください</span></p>
+            <h2 className="preference-title"><span>対戦準備 ({numPlayers}人マッチ)</span></h2>
+            <p className="preference-desc"><span>希望する順番を選択してください</span></p>
 
             {state.preferenceResultMsg ? (
               <div className="preference-result-box fade-in">
@@ -47,26 +50,38 @@ function OnlinePlayScreen() {
             ) : state.preferenceSubmitted ? (
               <div className="preference-waiting-box fade-in">
                 <Users size={36} className="pulse-icon" />
-                <p><span>相手の選択を待っています...</span></p>
+                <p><span>他のプレイヤーの選択を待っています...</span></p>
               </div>
             ) : (
-              <div className="preference-buttons">
-                <button
-                  className="btn btn-preference btn-first"
-                  onClick={() => actions.handleSelectPreference('first')}
-                >
-                  <Swords size={24} />
-                  <span>先攻を希望する</span>
-                </button>
-                <button
-                  className="btn btn-preference btn-second"
-                  onClick={() => actions.handleSelectPreference('second')}
-                >
-                  <Shield size={24} />
-                  <span>後攻を希望する</span>
-                </button>
+              <div className="preference-buttons grid-cols">
+                {Array.from({ length: numPlayers }).map((_, idx) => {
+                  const prefNum = idx + 1
+                  const label = numPlayers === 2
+                    ? (prefNum === 1 ? '先攻を希望する' : '後攻を希望する')
+                    : `${prefNum}番手を希望する`
+
+                  return (
+                    <button
+                      key={prefNum}
+                      className={`btn btn-preference btn-pref-${prefNum}`}
+                      onClick={() => actions.handleSelectPreference(prefNum)}
+                    >
+                      <Trophy size={20} />
+                      <span>{label}</span>
+                    </button>
+                  )
+                })}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 順番決定直後のでかでかカットイン演出 */}
+      {turnCutinMsg && (
+        <div className="cutin-overlay fade-in">
+          <div className="cutin-banner bounce">
+            <h2><span>{turnCutinMsg}</span></h2>
           </div>
         </div>
       )}
@@ -76,10 +91,8 @@ function OnlinePlayScreen() {
         <PlayingScreen state={state} actions={actions} />
       )}
 
-      {/* 最終リザルト画面 (決定的に描画漏れを回避) */}
-      {(state.gameState === 'clear' ||
-        state.gameState === 'game_over' ||
-        (state.gameState !== 'deciding_turn' && state.gameState !== 'playing')) && (
+      {/* 最終リザルト画面 */}
+      {state.gameState === 'game_over' && (
         <ResultScreen state={state} onRestart={actions.handleStartGame} />
       )}
     </div>

@@ -1,11 +1,12 @@
 function ActionPanel({ state, actions }) {
   const {
-    turn,
-    totalHandsCount,
+    myPlayerId,
+    currentTurnPlayerId,
+    totalActiveFingers,
     playerSelectedCall,
     playerSelectedAction,
     playerSubmittedAction,
-    playerActiveHands,
+    myState,
     animPhase,
   } = state
 
@@ -22,24 +23,25 @@ function ActionPanel({ state, actions }) {
       <div className="controls compact-controls fade-in">
         <div className="submitted-status compact-status">
           <span className="pulse-dot" />
-          <span className="submitted-text">セット完了！ 相手の決定を待っています...</span>
+          <span className="submitted-text">セット完了！ 他のプレイヤーの決定を待っています...</span>
         </div>
       </div>
     )
   }
 
+  const isMyTurn = currentTurnPlayerId === myPlayerId
   const hasCallSelection = playerSelectedCall !== null
   const hasActionSelection = playerSelectedAction !== null
 
   return (
     <div className="controls">
-      {turn === 'player' ? (
+      {isMyTurn ? (
         <>
           <div className="control-row">
             <div className="selector-group">
-              <span className="control-group-title">1. コール（予想数）</span>
+              <span className="control-group-title">1. コール（予想数: 0〜{totalActiveFingers}）</span>
               <div className={`call-buttons ${hasCallSelection ? 'has-selection' : ''}`}>
-                {Array.from({ length: totalHandsCount + 1 }, (_, i) => (
+                {Array.from({ length: totalActiveFingers + 1 }, (_, i) => (
                   <button
                     key={i}
                     className={`btn-call ${playerSelectedCall === i ? 'selected' : ''}`}
@@ -60,7 +62,7 @@ function ActionPanel({ state, actions }) {
                 >
                   なし (0)
                 </button>
-                {playerActiveHands.left && (
+                {myState.hands.left && (
                   <button
                     className={`btn btn-choice ${playerSelectedAction === 'left' ? 'active' : ''}`}
                     onClick={() => handleSelectAction('left')}
@@ -68,7 +70,7 @@ function ActionPanel({ state, actions }) {
                     左 (1)
                   </button>
                 )}
-                {playerActiveHands.right && (
+                {myState.hands.right && (
                   <button
                     className={`btn btn-choice ${playerSelectedAction === 'right' ? 'active' : ''}`}
                     onClick={() => handleSelectAction('right')}
@@ -76,7 +78,7 @@ function ActionPanel({ state, actions }) {
                     右 (1)
                   </button>
                 )}
-                {playerActiveHands.left && playerActiveHands.right && (
+                {myState.hands.left && myState.hands.right && (
                   <button
                     className={`btn btn-choice ${playerSelectedAction === 'both' ? 'active' : ''}`}
                     onClick={() => handleSelectAction('both')}
@@ -98,7 +100,7 @@ function ActionPanel({ state, actions }) {
         </>
       ) : (
         <div className="selector-group full-width">
-          <span className="control-group-title">上げる指を選び「決定」を押せ！</span>
+          <span className="control-group-title">親のターンです。上げる指を選び「決定」を押せ！</span>
           <div className={`action-buttons horizontal ${hasActionSelection ? 'has-selection' : ''}`}>
             <button
               className={`btn btn-choice ${playerSelectedAction === 'none' ? 'active' : ''}`}
@@ -106,7 +108,7 @@ function ActionPanel({ state, actions }) {
             >
               上げない (0)
             </button>
-            {playerActiveHands.left && (
+            {myState.hands.left && (
               <button
                 className={`btn btn-choice ${playerSelectedAction === 'left' ? 'active' : ''}`}
                 onClick={() => handleSelectAction('left')}
@@ -114,7 +116,7 @@ function ActionPanel({ state, actions }) {
                 左親指 (1)
               </button>
             )}
-            {playerActiveHands.right && (
+            {myState.hands.right && (
               <button
                 className={`btn btn-choice ${playerSelectedAction === 'right' ? 'active' : ''}`}
                 onClick={() => handleSelectAction('right')}
@@ -122,7 +124,7 @@ function ActionPanel({ state, actions }) {
                 右親指 (1)
               </button>
             )}
-            {playerActiveHands.left && playerActiveHands.right && (
+            {myState.hands.left && myState.hands.right && (
               <button
                 className={`btn btn-choice ${playerSelectedAction === 'both' ? 'active' : ''}`}
                 onClick={() => handleSelectAction('both')}

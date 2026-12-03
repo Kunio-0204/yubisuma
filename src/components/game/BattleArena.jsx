@@ -1,62 +1,106 @@
 function BattleArena({ state }) {
   const {
-    turn,
-    enemyActiveHands,
-    enemyHandsCount,
-    playerActiveHands,
-    playerHandsCount,
-    enemyAction,
-    playerAction,
+    myPlayerId,
+    playerStates,
+    currentTurnPlayerId,
     animPhase,
     currentCall,
     message,
     subMessage,
-    opponentReady,
+    opponentReadyMap,
+    rankings,
   } = state
 
+  // 自分以外のプレイヤーを取得
+  const opponents = playerStates.filter((p) => p.playerId !== myPlayerId)
+  const myState = playerStates.find((p) => p.playerId === myPlayerId) || {
+    hands: { left: true, right: true },
+    status: 'active',
+  }
+
+  const isMyTurn = currentTurnPlayerId === myPlayerId
+
+  // プレイヤーごとの表示バッジ・ステータス判定
+  const getPlayerBadge = (pId) => {
+    const rankEntry = rankings.find((r) => r.playerId === pId)
+    if (rankEntry) {
+      return <span className="badge-finished">👑 {rankEntry.rank}位クリア！</span>
+    }
+    const pState = playerStates.find((p) => p.playerId === pId)
+    if (pState?.status === 'dropped') {
+      return <span className="badge-dropped">切断 (脱落)</span>
+    }
+    if (currentTurnPlayerId === pId) {
+      return <span className="badge-parent">★ 親</span>
+    }
+    return null
+  }
+
+  const isReady = (pId) => {
+    return opponentReadyMap[pId] || false
+  }
+
   return (
-    <div className="battle-arena">
-      {/* 相手の手エリア */}
-      <div className="hand-section enemy-section">
-        <div className="section-header-row">
-          <span className="section-label">相手 (残り {enemyHandsCount}本)</span>
-          {opponentReady && animPhase === 'none' && (
-            <div className="speech-bubble fade-in">
-              <span>準備完了！</span>
+    <div className={`battle-arena layout-${opponents.length + 1}p`}>
+      {/* 相手プレイヤーエリア（人数によって配置が変化） */}
+      <div className="opponents-grid">
+        {opponents.map((op, idx) => {
+          const isOpParent = currentTurnPlayerId === op.playerId
+          const isOpFinished = op.status === 'finished'
+          const isOpDropped = op.status === 'dropped'
+
+          return (
+            <div
+              key={op.playerId}
+              className={`opponent-slot slot-${idx + 1} ${isOpParent ? 'is-parent-slot' : ''} ${
+                isOpFinished || isOpDropped ? 'is-inactive-slot' : ''
+              }`}
+            >
+              <div className="section-header-row">
+                <span className="section-label">
+                  対戦相手 {idx + 1} ({ (op.hands.left ? 1 : 0) + (op.hands.right ? 1 : 0) }本)
+                </span>
+                {getPlayerBadge(op.playerId)}
+                {isReady(op.playerId) && animPhase === 'none' && !isOpFinished && (
+                  <div className="speech-bubble fade-in">
+                    <span>準備完了！</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="hands-row">
+                {op.hands.right && (
+                  <img
+                    src={`/img/enemy_right_${
+                      (animPhase === 'call_number' || animPhase === 'show_hands') && op.selectedAction && op.selectedAction !== 'none'
+                        ? 'up'
+                        : 'down'
+                    }.png`}
+                    className="hand-img enemy-hand"
+                    alt="相手の右手"
+                  />
+                )}
+                {op.hands.left && (
+                  <img
+                    src={`/img/enemy_left_${
+                      (animPhase === 'call_number' || animPhase === 'show_hands') && op.selectedAction && op.selectedAction !== 'none'
+                        ? 'up'
+                        : 'down'
+                    }.png`}
+                    className="hand-img enemy-hand"
+                    alt="相手の左手"
+                  />
+                )}
+              </div>
             </div>
-          )}
-        </div>
-        <div className="hands-row">
-          {/* プレイヤーから見て左側に「相手の右手(right)」を配置 */}
-          {enemyActiveHands.right && (
-            <img
-              src={`/img/enemy_right_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') &&
-                (enemyAction === 'right' || enemyAction === 'both')
-                  ? 'up'
-                  : 'down'
-              }.png`}
-              className="hand-img enemy-hand"
-              alt="相手の右手"
-            />
-          )}
-          {/* プレイヤーから見て右側に「相手の左手(left)」を配置 */}
-          {enemyActiveHands.left && (
-            <img
-              src={`/img/enemy_left_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') &&
-                (enemyAction === 'left' || enemyAction === 'both')
-                  ? 'up'
-                  : 'down'
-              }.png`}
-              className="hand-img enemy-hand"
-              alt="相手の左手"
-            />
-          )}
-        </div>
+          )
+        })}
+
+        {/* 3人対戦時の空きスロット（田の字レイアウトのバランス用） */}
+        {opponents.length === 2 && <div className="opponent-slot slot-empty" />}
       </div>
 
-      {/* 中央演出・実況エリア（特等席） */}
+      {/* 中央演出・実況ステージ */}
       <div className="center-stage">
         {animPhase === 'none' ? (
           <div className="message-box fade-in">
@@ -85,14 +129,24 @@ function BattleArena({ state }) {
         )}
       </div>
 
-      {/* 自分の手エリア */}
-      <div className="hand-section player-section">
+      {/* 自分プレイヤーエリア（常に右下／下部に固定） */}
+      <div
+        className={`player-slot ${isMyTurn ? 'is-parent-slot' : ''} ${
+          myState.status === 'finished' || myState.status === 'dropped' ? 'is-inactive-slot' : ''
+        }`}
+      >
+        <div className="section-header-row">
+          <span className="section-label">
+            自分 ({ (myState.hands.left ? 1 : 0) + (myState.hands.right ? 1 : 0) }本)
+          </span>
+          {getPlayerBadge(myPlayerId)}
+        </div>
+
         <div className="hands-row">
-          {playerActiveHands.left && (
+          {myState.hands.left && (
             <img
               src={`/img/player_left_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') &&
-                (playerAction === 'left' || playerAction === 'both')
+                (animPhase === 'call_number' || animPhase === 'show_hands') && state.playerSelectedAction && state.playerSelectedAction !== 'none'
                   ? 'up'
                   : 'down'
               }.png`}
@@ -100,11 +154,10 @@ function BattleArena({ state }) {
               alt="自分の左手"
             />
           )}
-          {playerActiveHands.right && (
+          {myState.hands.right && (
             <img
               src={`/img/player_right_${
-                (animPhase === 'call_number' || animPhase === 'show_hands') &&
-                (playerAction === 'right' || playerAction === 'both')
+                (animPhase === 'call_number' || animPhase === 'show_hands') && state.playerSelectedAction && state.playerSelectedAction !== 'none'
                   ? 'up'
                   : 'down'
               }.png`}
@@ -113,7 +166,6 @@ function BattleArena({ state }) {
             />
           )}
         </div>
-        <span className="section-label">自分 (残り {playerHandsCount}本)</span>
       </div>
     </div>
   )

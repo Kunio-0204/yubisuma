@@ -1,35 +1,64 @@
+import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Swords, Users, Settings, ChevronRight } from 'lucide-react'
+import { Swords, Users, Key, X, Loader2 } from 'lucide-react'
+import { socket } from '../lib/socket'
+import { getPlayerId, setCurrentRoomId } from '../lib/player'
 
 function OnlineModeScreen() {
   const navigate = useNavigate()
+  const [queuingMode, setQueuingMode] = useState(null) // '1v1' | '4p' | null
+  const [queueStatus, setQueueStatus] = useState({ current: 0, target: 2 })
 
-  const onlineModes = [
-    {
-      id: '1v1',
-      title: '1対1 (王道)',
-      desc: 'タイマンで指スマのガチ勝負！',
-      icon: Swords,
-      badge: '人気',
-    },
-    {
-      id: '4p',
-      title: '4人対戦',
-      desc: '最大4人でサバイバルマッチ！',
-      icon: Users,
-      badge: '準備中',
-    },
-    {
-      id: 'custom',
-      title: 'カスタム対戦',
-      desc: '手の本数や特殊ルールを自由に設定',
-      icon: Settings,
-      badge: '準備中',
-    },
-  ]
+  useEffect(() => {
+    function onQueueStatus(data) {
+      if (data.mode === (queuingMode === '1v1' ? 'random_1v1' : 'random_4p')) {
+        setQueueStatus({ current: data.current, target: data.target })
+      }
+    }
+
+    function onMatchFound(data) {
+      console.log('🟢 ランダムマッチ成立:', data)
+      if (data.roomId) {
+        setCurrentRoomId(data.roomId)
+        navigate('/play/online', { state: { roomId: data.roomId } })
+      }
+    }
+
+    socket.on('queue_status', onQueueStatus)
+    socket.on('match_found', onMatchFound)
+    socket.on('room_joined', onMatchFound)
+
+    return () => {
+      socket.off('queue_status', onQueueStatus)
+      socket.off('match_found', onMatchFound)
+      socket.off('room_joined', onMatchFound)
+    }
+  }, [queuingMode, navigate])
+
+  const handleStartQueue = (mode) => {
+    setQueuingMode(mode)
+    setQueueStatus({ current: 1, target: mode === '1v1' ? 2 : 4 })
+    const playerId = getPlayerId()
+    if (mode === '1v1') {
+      socket.emit('join_queue_1v1', { playerId })
+    } else {
+      socket.emit('join_queue_4p', { playerId })
+    }
+  }
+
+  const handleCancelQueue = () => {
+    socket.emit('leave_queue')
+    setQueuingMode(null)
+  }
 
   const handleSelectMode = (modeId) => {
-    navigate(`/online/lobby?mode=${modeId}`)
+    if (modeId === '1v1') {
+      handleStartQueue('1v1')
+    } else if (modeId === '4p') {
+      handleStartQueue('4p')
+    } else if (modeId === 'custom') {
+      navigate('/online/lobby')
+    }
   }
 
   return (
@@ -40,33 +69,82 @@ function OnlineModeScreen() {
       </div>
 
       <div className="online-mode-list">
-        {onlineModes.map((m) => {
-          const IconComponent = m.icon
-          return (
-            <div
-              key={m.id}
-              className="online-mode-card"
-              onClick={() => handleSelectMode(m.id)}
-            >
-              <div className="online-mode-icon">
-                <IconComponent size={24} />
-              </div>
-              <div className="online-mode-info">
-                <div className="online-mode-top">
-                  <span className="online-mode-title">{m.title}</span>
-                  {m.badge && (
-                    <span className={`mode-badge ${m.badge === '準備中' ? 'badge-muted' : 'badge-primary'}`}>
-                      {m.badge}
-                    </span>
-                  )}
-                </div>
-                <p className="online-mode-desc">{m.desc}</p>
-              </div>
-              <ChevronRight size={18} className="mode-arrow" />
+        {/* 1対1 (ランダムマッチ) - 黄色系 */}
+        <div
+          className="online-mode-card card-yellow"
+          onClick={() => handleSelectMode('1v1')}
+        >
+          <div className="online-mode-icon icon-yellow">
+            <Swords size={26} />
+          </div>
+          <div className="online-mode-info">
+            <div className="online-mode-top">
+              <span className="online-mode-title">1対1 (王道)</span>
+              <span className="mode-badge badge-primary">人気</span>
             </div>
-          )
-        })}
+            <p className="online-mode-desc">タイマンで指スマのガチ勝負！自動マッチング</p>
+          </div>
+        </div>
+
+        {/* 4人対戦 (ランダムマッチ) - 青色系 & 4色人型アイコン */}
+        <div
+          className="online-mode-card card-blue"
+          onClick={() => handleSelectMode('4p')}
+        >
+          <div className="online-mode-icon icon-blue multi-user-icon">
+            <div className="mini-avatars">
+              <span className="dot-avatar bg-blue-500" title="プレイヤー1" />
+              <span className="dot-avatar bg-red-500" title="プレイヤー2" />
+              <span className="dot-avatar bg-green-500" title="プレイヤー3" />
+              <span className="dot-avatar bg-yellow-500" title="プレイヤー4" />
+            </div>
+            <Users size={22} />
+          </div>
+          <div className="online-mode-info">
+            <div className="online-mode-top">
+              <span className="online-mode-title">4人対戦バトル</span>
+              <span className="mode-badge badge-blue">サバイバル</span>
+            </div>
+            <p className="online-mode-desc">最大4人で生き残りをかけた激闘！</p>
+          </div>
+        </div>
+
+        {/* カスタム対戦 (プライベートマッチ) - 紫色系 */}
+        <div
+          className="online-mode-card card-purple"
+          onClick={() => handleSelectMode('custom')}
+        >
+          <div className="online-mode-icon icon-purple">
+            <Key size={24} />
+          </div>
+          <div className="online-mode-info">
+            <div className="online-mode-top">
+              <span className="online-mode-title">カスタム対戦 (合言葉)</span>
+              <span className="mode-badge badge-purple">2〜4人</span>
+            </div>
+            <p className="online-mode-desc">合言葉を作って友達や仲間とプライベート対戦！</p>
+          </div>
+        </div>
       </div>
+
+      {/* キュー待機中モーダル */}
+      {queuingMode && (
+        <div className="disconnect-overlay fade-in">
+          <div className="disconnect-modal queue-modal">
+            <Loader2 size={48} className="pulse-icon text-primary" />
+            <h3><span>マッチング中...</span></h3>
+            <p className="queue-status-text">
+              <span>現在 <b>{queueStatus.current}</b> / {queueStatus.target} 人</span>
+            </p>
+            <p className="sub-text"><span>対戦相手を探しています。しばらくお待ちください。</span></p>
+
+            <button className="btn btn-danger-outline btn-cancel-queue" onClick={handleCancelQueue}>
+              <X size={18} />
+              <span>キャンセルして戻る</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

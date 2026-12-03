@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, Key, Copy, Check, Users, RefreshCw, AlertCircle } from 'lucide-react'
+import { Plus, Key, Copy, Check, Users, RefreshCw, AlertCircle, Play } from 'lucide-react'
 import { socket } from '../lib/socket'
 import { getPlayerId, setCurrentRoomId } from '../lib/player'
 
@@ -12,6 +12,10 @@ function LobbyScreen() {
   const [copied, setCopied] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
+
+  // プライベート合言葉ルームの参加者リスト
+  const [roomPlayers, setRoomPlayers] = useState([])
+  const [isHost, setIsHost] = useState(false)
 
   const timeoutRef = useRef(null)
 
@@ -32,24 +36,43 @@ function LobbyScreen() {
   }
 
   useEffect(() => {
+    const myId = getPlayerId()
     if (activeTab === 'create' && !passcode) {
       startResponseTimeout()
-      socket.emit('create_room', { playerId: getPlayerId() })
+      socket.emit('create_room', { playerId: myId })
     }
 
-    function onRoomCreated({ roomId }) {
+    function onRoomCreated({ roomId, players }) {
       clearResponseTimeout()
       setIsSubmitting(false)
       setPasscode(roomId)
+      setRoomPlayers(players || [myId])
+      setIsHost(true)
+      setErrorMessage('')
+    }
+
+    function onRoomJoined({ roomId, players }) {
+      clearResponseTimeout()
+      setIsSubmitting(false)
+      setPasscode(roomId)
+      setRoomPlayers(players || [])
+      // 自分がホスト（先頭プレイヤー）かどうか
+      if (players && players[0] === myId) {
+        setIsHost(true)
+      }
       setErrorMessage('')
     }
 
     function onMatchFound({ roomId }) {
       clearResponseTimeout()
       setIsSubmitting(false)
-      console.log('🟢 マッチング成功！対戦準備へ移動します:', roomId)
+      console.log('🟢 プライベートマッチ開始！対戦画面へ移動します:', roomId)
       setCurrentRoomId(roomId)
       navigate('/play/online', { state: { roomId } })
+    }
+
+    function onOpponentLeft({ players }) {
+      if (players) setRoomPlayers(players)
     }
 
     function onRoomError({ message }) {
@@ -59,15 +82,17 @@ function LobbyScreen() {
     }
 
     socket.on('room_created', onRoomCreated)
-    socket.on('room_joined', onMatchFound)
+    socket.on('room_joined', onRoomJoined)
     socket.on('match_found', onMatchFound)
+    socket.on('opponent_left', onOpponentLeft)
     socket.on('room_error', onRoomError)
 
     return () => {
       clearResponseTimeout()
       socket.off('room_created', onRoomCreated)
-      socket.off('room_joined', onMatchFound)
+      socket.off('room_joined', onRoomJoined)
       socket.off('match_found', onMatchFound)
+      socket.off('opponent_left', onOpponentLeft)
       socket.off('room_error', onRoomError)
     }
   }, [activeTab, passcode, navigate])
@@ -90,6 +115,11 @@ function LobbyScreen() {
     setErrorMessage('')
     startResponseTimeout()
     socket.emit('join_room', { roomId: inputPasscode, playerId: getPlayerId() })
+  }
+
+  const handleStartGame = () => {
+    if (!passcode || roomPlayers.length < 2) return
+    socket.emit('start_private_game', { roomId: passcode })
   }
 
   const handleTabChange = (tab) => {
@@ -127,8 +157,8 @@ function LobbyScreen() {
 
       {activeTab === 'create' ? (
         <div className="lobby-content fade-in">
-          <h3 className="lobby-title">対戦ルームを作成</h3>
-          <p className="lobby-desc">以下の合言葉を対戦相手に共有してください。</p>
+          <h3 className="lobby-title">カスタム対戦ルームを作成</h3>
+          <p className="lobby-desc">以下の合言葉を対戦相手に共有してください（最大4人）。</p>
 
           <div className="passcode-box">
             <span className="passcode-label">合言葉</span>
@@ -141,7 +171,7 @@ function LobbyScreen() {
           </div>
 
           <button
-            className="btn btn-secondary-outline btn-sm"
+            className="btn btn-secondary-outline btn-sm mb-3"
             onClick={handleCreateNewCode}
             disabled={isSubmitting}
           >
@@ -149,14 +179,30 @@ function LobbyScreen() {
             新しい合言葉を発行
           </button>
 
-          <div className="lobby-status">
+          <div className="lobby-status mb-4">
             <Users size={20} className="pulse-icon" />
-            <span>対戦相手の参加を待っています...</span>
+            <span>参加者: <b>{roomPlayers.length}</b> / 4 人</span>
           </div>
+
+          {/* ホスト用 開始ボタン */}
+          {isHost ? (
+            <button
+              className="btn btn-submit"
+              onClick={handleStartGame}
+              disabled={roomPlayers.length < 2}
+            >
+              <Play size={18} className="icon-mr" />
+              {roomPlayers.length < 2 ? '2人以上で開始可能' : 'ゲームを開始する！'}
+            </button>
+          ) : (
+            <div className="waiting-host-notice">
+              <p><span>ホストがゲームを開始するのを待っています...</span></p>
+            </div>
+          )}
         </div>
       ) : (
         <div className="lobby-content fade-in">
-          <h3 className="lobby-title">合言葉を入力</h3>
+          <h3 className="lobby-title">合言葉を入力して参加</h3>
           <p className="lobby-desc">ホストから教えてもらった4桁の合言葉を入力してください。</p>
 
           <div className="passcode-input-group">
