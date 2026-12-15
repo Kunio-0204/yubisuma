@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { Swords, Users, Key, X, Loader2 } from 'lucide-react'
 import { socket } from '../lib/socket'
 import { getPlayerId, getPlayerName, setCurrentRoomId } from '../lib/player'
 
 function OnlineModeScreen() {
   const navigate = useNavigate()
+  const location = useLocation()
   const [queuingMode, setQueuingMode] = useState(null) // '1v1' | '4p' | null
   const [queueStatus, setQueueStatus] = useState({ current: 0, target: 2 })
 
@@ -37,26 +38,28 @@ function OnlineModeScreen() {
       if (data.roomId) {
         isMatchedRef.current = true
         setCurrentRoomId(data.roomId)
-        navigate('/play/online', {
-          state: {
-            roomId: data.roomId,
-            players: data.players || [],
-            playerStates: data.playerStates || [],
-          },
-        })
+        navigate(
+          { pathname: '/play/online', search: location.search },
+          {
+            state: {
+              roomId: data.roomId,
+              gameState: data.gameState || 'deciding_turn',
+              players: data.players || [],
+              playerStates: data.playerStates || [],
+            },
+          }
+        )
       }
     }
 
     socket.on('queue_status', onQueueStatus)
     socket.on('match_found', onMatchFound)
-    socket.on('room_joined', onMatchFound)
 
     return () => {
       socket.off('queue_status', onQueueStatus)
       socket.off('match_found', onMatchFound)
-      socket.off('room_joined', onMatchFound)
     }
-  }, [queuingMode, navigate])
+  }, [queuingMode, navigate, location.search])
 
   const handleStartQueue = (mode) => {
     isMatchedRef.current = false

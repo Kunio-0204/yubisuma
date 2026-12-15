@@ -1,6 +1,6 @@
 import express, { Request, Response } from 'express'
 import http from 'http'
-import { Server } from 'socket.io'
+import { Server, Socket } from 'socket.io'
 import cors from 'cors'
 import helmet from 'helmet'
 
@@ -56,6 +56,8 @@ app.get(['/', '/health', '/api/health'], (_req: Request, res: Response) => {
 const server = http.createServer(app)
 
 const io = new Server(server, {
+  pingInterval: 10000,
+  pingTimeout: 20000,
   cors: {
     origin: (origin, callback) => {
       if (isOriginAllowed(origin)) {
@@ -88,6 +90,11 @@ interface PlayerState {
   isOnline: boolean
 }
 
+interface SyncedPlayerState extends PlayerState {
+  hasSubmittedAction: boolean
+  hasSubmittedPreference: boolean
+}
+
 interface RankEntry {
   playerId: string
   playerName: string
@@ -109,14 +116,17 @@ interface Room {
   turnOrder: string[] // 確定した順番 (playerIdの配列)
   currentTurnIndex: number // 現在の親の turnOrder インデックス
   currentTurnPlayerId: string // 現在の親プレイヤーID
+  turnNumber: number // 単調増加ターン番号 (1〜)
   createdAt: Date
   lastActivityAt: number
+  phaseUpdatedAt: number
   gameState: GameState
   playerStates: Map<string, PlayerState> // Key: playerId
   rematchRequests: Set<string> // Set of playerId
   scores: Map<string, number> // Key: playerId
   rankings: RankEntry[]
   disconnectTimers: Map<string, NodeJS.Timeout> // Key: playerId
+  preferenceStartTimer?: NodeJS.Timeout
   privateHostId?: string
 }
 
@@ -131,6 +141,15 @@ const CLEANUP_INTERVAL = 5 * 60 * 1000
 const WAITING_MAX_AGE = 30 * 60 * 1000
 const INACTIVE_MAX_AGE = 60 * 60 * 1000
 
+function clearRoomTimers(room: Room) {
+  room.disconnectTimers.forEach((timer) => clearTimeout(timer))
+  room.disconnectTimers.clear()
+  if (room.preferenceStartTimer) {
+    clearTimeout(room.preferenceStartTimer)
+    room.preferenceStartTimer = undefined
+  }
+}
+
 setInterval(() => {
   const now = Date.now()
   rooms.forEach((room, roomId) => {
@@ -138,7 +157,7 @@ setInterval(() => {
     const isInactiveExpired = now - room.lastActivityAt > INACTIVE_MAX_AGE
 
     if (isWaitingExpired || isInactiveExpired) {
-      room.disconnectTimers.forEach((timer) => clearTimeout(timer))
+      clearRoomTimers(room)
       rooms.delete(roomId)
       console.log(
         `[Cleaner] 🧹 放置ルームを自動削除しました: ${roomId} (理由: ${
@@ -166,6 +185,86 @@ function clonePlayerStates(playerStates: Map<string, PlayerState>): PlayerState[
   }))
 }
 
+// 同期用 PlayerState 配列（他プレイヤーの未公開アクションを伏せつつ提出済みフラグを付与）
+function clonePlayerStatesForSync(
+  playerStates: Map<string, PlayerState>,
+  viewerPlayerId?: string,
+  revealActions = false
+): SyncedPlayerState[] {
+  return Array.from(playerStates.values()).map((ps) => {
+    const canSeeSecret = revealActions || (viewerPlayerId !== undefined && ps.playerId === viewerPlayerId)
+    return {
+      ...ps,
+      hands: { ...ps.hands },
+      selectedAction: canSeeSecret ? ps.selectedAction : null,
+      selectedCall: canSeeSecret ? ps.selectedCall : null,
+      hasSubmittedAction: ps.selectedAction !== null,
+      hasSubmittedPreference: ps.preference !== null,
+    }
+  })
+}
+
+// Single Source of Truth 同期ペイロードを構築
+function buildRoomSyncPayload(room: Room, viewerPlayerId?: string, syncReason = 'sync') {
+  const currentTurnPlayerId =
+    room.turnOrder.length > 0
+      ? room.turnOrder[room.currentTurnIndex] || room.currentTurnPlayerId
+      : room.currentTurnPlayerId
+
+  const readyPlayerIds: string[] = []
+  const preferenceSubmittedPlayerIds: string[] = []
+
+  room.playerStates.forEach((ps) => {
+    if (ps.status === 'active' && ps.selectedAction !== null) {
+      readyPlayerIds.push(ps.playerId)
+    }
+    if (ps.preference !== null) {
+      preferenceSubmittedPlayerIds.push(ps.playerId)
+    }
+  })
+
+  return {
+    roomId: room.id,
+    mode: room.mode,
+    maxPlayers: room.maxPlayers,
+    gameState: room.gameState,
+    phase: room.gameState,
+    players: [...room.players],
+    turnOrder: [...room.turnOrder],
+    currentTurnIndex: room.currentTurnIndex,
+    currentTurnPlayerId,
+    turnNumber: room.turnNumber,
+    playerStates: clonePlayerStatesForSync(room.playerStates, viewerPlayerId, false),
+    readyPlayerIds,
+    preferenceSubmittedPlayerIds,
+    rematchRequestedPlayerIds: Array.from(room.rematchRequests),
+    scores: getScoresObject(room.scores),
+    rankings: room.rankings.map((r) => ({ ...r })),
+    serverTime: Date.now(),
+    syncReason,
+  }
+}
+
+// フェーズ遷移ログ付きヘルパー
+function transitionRoomPhase(room: Room, nextPhase: GameState, reason: string) {
+  const prevPhase = room.gameState
+  room.gameState = nextPhase
+  room.phaseUpdatedAt = Date.now()
+  room.lastActivityAt = room.phaseUpdatedAt
+  console.log(
+    `[Phase] 🔀 [${room.id}] ${prevPhase} -> ${nextPhase} (reason=${reason}, turn=${room.turnNumber}, parent=${room.currentTurnPlayerId || '-'})`
+  )
+}
+
+// 単一クライアントへ最新ルーム状態を送信
+function sendRoomSync(socket: Socket, room: Room, viewerPlayerId: string | undefined, reason: string) {
+  const payload = buildRoomSyncPayload(room, viewerPlayerId, reason)
+  console.log(
+    `[Sync] 📡 room_sync [${room.id}] to=${viewerPlayerId || socket.id} phase=${room.gameState} turn=${room.turnNumber} reason=${reason}`
+  )
+  socket.emit('room_sync', payload)
+}
+
 // 4桁の重複しない合言葉（ルームID）を生成
 function generateRoomId(): string {
   let id = ''
@@ -187,6 +286,108 @@ function getScoresObject(scoresMap: Map<string, number>): Record<string, number>
     obj[pId] = score
   })
   return obj
+}
+
+// ルームとプレイヤー状態を roomId / playerId / socket.id から確実に解決
+function findRoomAndPlayer(
+  socket: Socket,
+  roomId?: string,
+  playerId?: string
+): { room?: Room; pState?: PlayerState } {
+  let room = roomId ? rooms.get(roomId) : undefined
+
+  if (!room && playerId) {
+    for (const r of rooms.values()) {
+      if (r.players.includes(playerId) || r.playerStates.has(playerId)) {
+        room = r
+        break
+      }
+    }
+  }
+
+  if (!room) {
+    for (const r of rooms.values()) {
+      for (const ps of r.playerStates.values()) {
+        if (ps.socketId === socket.id) {
+          room = r
+          break
+        }
+      }
+      if (room) break
+    }
+  }
+
+  if (!room) return {}
+
+  let pState = playerId ? room.playerStates.get(playerId) : undefined
+  if (!pState) {
+    for (const ps of room.playerStates.values()) {
+      if (ps.socketId === socket.id) {
+        pState = ps
+        break
+      }
+    }
+  }
+
+  return { room, pState }
+}
+
+// 再接続等でソケットIDが変わった場合も含め、既存プレイヤーへ確実に再紐づけ
+function rebindSocketToPlayer(
+  socket: Socket,
+  room: Room,
+  pState: PlayerState,
+  playerName?: string,
+  source = 'sync'
+): boolean {
+  const prevSocketId = pState.socketId
+  const wasOffline = !pState.isOnline
+  const hadDisconnectTimer = room.disconnectTimers.has(pState.playerId)
+
+  if (hadDisconnectTimer) {
+    clearTimeout(room.disconnectTimers.get(pState.playerId)!)
+    room.disconnectTimers.delete(pState.playerId)
+  }
+
+  pState.socketId = socket.id
+  pState.isOnline = true
+
+  if (playerName) {
+    pState.playerName = sanitizePlayerName(playerName)
+  }
+
+  if (pState.status === 'dropped' && room.gameState !== 'game_over') {
+    pState.status = 'active'
+    room.rankings = room.rankings.filter((r) => r.playerId !== pState.playerId)
+  }
+
+  if (!socket.rooms.has(room.id)) {
+    socket.join(room.id)
+  }
+
+  room.lastActivityAt = Date.now()
+
+  if (prevSocketId !== socket.id || wasOffline || hadDisconnectTimer) {
+    console.log(
+      `[Reconnect] 🔌 [${room.id}] ${pState.playerName}(${pState.playerId}) socket:${prevSocketId}->${socket.id} phase=${room.gameState} via=${source}`
+    )
+    const readyPlayerIds: string[] = []
+    room.playerStates.forEach((ps) => {
+      if (ps.status === 'active' && ps.selectedAction !== null) {
+        readyPlayerIds.push(ps.playerId)
+      }
+    })
+    socket.to(room.id).emit('opponent_reconnected', {
+      playerId: pState.playerId,
+      playerName: pState.playerName,
+      message: `${pState.playerName} が再接続しました！`,
+      playerStates: clonePlayerStatesForSync(room.playerStates, undefined, false),
+      readyPlayerIds,
+    })
+    return true
+  }
+
+  return false
 }
 
 // キューのステータスを通知
@@ -223,7 +424,6 @@ function createRandomRoom(entries: QueueEntry[], mode: GameMode, maxPlayers: num
   const scores = new Map<string, number>()
 
   entries.forEach((entry, index) => {
-    // クライアントから送信された playerId / playerName をそのまま使用
     let playerId = entry.playerId || `p_${entry.socketId.substring(0, 6)}_${index}`
     if (playerStates.has(playerId)) {
       playerId = `${playerId}_${index}`
@@ -251,8 +451,10 @@ function createRandomRoom(entries: QueueEntry[], mode: GameMode, maxPlayers: num
     turnOrder: [],
     currentTurnIndex: 0,
     currentTurnPlayerId: '',
+    turnNumber: 0,
     createdAt: new Date(),
     lastActivityAt: now,
+    phaseUpdatedAt: now,
     gameState: 'deciding_turn',
     playerStates,
     rematchRequests: new Set(),
@@ -270,13 +472,14 @@ function createRandomRoom(entries: QueueEntry[], mode: GameMode, maxPlayers: num
     }
   })
 
-  console.log(`[Socket.io] 🎲 ランダムマッチ成立 [${mode}]: ルーム ${roomId}, 参加者: ${players.join(', ')}`)
+  console.log(`[Phase] 🎲 ランダムマッチ成立 [${mode}]: ルーム ${roomId}, phase=deciding_turn, 参加者: ${players.join(', ')}`)
 
   io.to(roomId).emit('match_found', {
     roomId,
+    gameState: room.gameState,
     players,
     maxPlayers,
-    playerStates: clonePlayerStates(playerStates),
+    playerStates: clonePlayerStatesForSync(playerStates, undefined, false),
   })
 }
 
@@ -320,6 +523,242 @@ function getNextTurnPlayerId(room: Room): string {
   return active[0]
 }
 
+// 希望順位が全員分揃っているか判定し、揃っていれば順番を確定して playing へ遷移
+function checkAndFinalizeTurnPreference(room: Room): boolean {
+  if (room.gameState !== 'deciding_turn') return false
+
+  const activePlayers = room.players.filter((id) => room.playerStates.get(id)?.status === 'active')
+  if (activePlayers.length === 0) return false
+
+  const allSubmitted = activePlayers.every((id) => {
+    const state = room.playerStates.get(id)
+    return state && state.preference !== null
+  })
+
+  if (!allSubmitted) return false
+
+  console.log(`[Phase] 📊 全員の希望順位が揃ったため順番を確定します [${room.id}]`)
+
+  const numPlayers = activePlayers.length
+  const assignedOrder: string[] = new Array(numPlayers).fill('')
+  const rankCounts = new Map<number, string[]>()
+
+  activePlayers.forEach((pId) => {
+    const pref = room.playerStates.get(pId)?.preference || 1
+    if (!rankCounts.has(pref)) rankCounts.set(pref, [])
+    rankCounts.get(pref)!.push(pId)
+  })
+
+  const unassignedPlayers: string[] = []
+
+  rankCounts.forEach((pIds, rank) => {
+    if (pIds.length === 1) {
+      const pId = pIds[0]
+      const idx = rank - 1
+      if (idx >= 0 && idx < numPlayers && !assignedOrder[idx]) {
+        assignedOrder[idx] = pId
+      } else {
+        unassignedPlayers.push(pId)
+      }
+    } else {
+      pIds.forEach((pId) => unassignedPlayers.push(pId))
+    }
+  })
+
+  const availableIndices: number[] = []
+  for (let i = 0; i < numPlayers; i++) {
+    if (!assignedOrder[i]) availableIndices.push(i)
+  }
+
+  availableIndices.sort(() => Math.random() - 0.5)
+  unassignedPlayers.sort(() => Math.random() - 0.5)
+
+  unassignedPlayers.forEach((pId, idx) => {
+    const targetIdx = availableIndices[idx]
+    assignedOrder[targetIdx] = pId
+  })
+
+  room.turnOrder = assignedOrder
+  room.currentTurnIndex = 0
+  room.currentTurnPlayerId = room.turnOrder[0] || ''
+  room.turnNumber = 1
+
+  transitionRoomPhase(room, 'playing', 'all_preferences_submitted')
+  console.log(`[Phase] 🎯 順番確定 [${room.id}]: ${room.turnOrder.join(' -> ')} (先攻: ${room.currentTurnPlayerId})`)
+
+  io.to(room.id).emit('turn_preference_result', {
+    roomId: room.id,
+    gameState: room.gameState,
+    turnOrder: room.turnOrder,
+    firstPlayerId: room.currentTurnPlayerId,
+    currentTurnPlayerId: room.currentTurnPlayerId,
+    turnNumber: room.turnNumber,
+    playerStates: clonePlayerStatesForSync(room.playerStates, undefined, false),
+    scores: getScoresObject(room.scores),
+  })
+
+  if (room.preferenceStartTimer) {
+    clearTimeout(room.preferenceStartTimer)
+  }
+  const scheduledTurnNumber = room.turnNumber
+  room.preferenceStartTimer = setTimeout(() => {
+    room.preferenceStartTimer = undefined
+    const currentRoom = rooms.get(room.id)
+    if (
+      currentRoom &&
+      currentRoom.gameState === 'playing' &&
+      currentRoom.turnNumber === scheduledTurnNumber
+    ) {
+      // 既にアクション提出済みの人がいる場合はリセットさせず room_sync で最新状態を揃える
+      const hasAnyAction = Array.from(currentRoom.playerStates.values()).some(
+        (ps) => ps.status === 'active' && ps.selectedAction !== null
+      )
+      if (hasAnyAction) {
+        currentRoom.playerStates.forEach((ps) => {
+          const targetSocket = io.sockets.sockets.get(ps.socketId)
+          if (targetSocket) {
+            sendRoomSync(targetSocket, currentRoom, ps.playerId, 'game_start_sync')
+          }
+        })
+      } else {
+        io.to(currentRoom.id).emit('game_start', {
+          roomId: currentRoom.id,
+          gameState: currentRoom.gameState,
+          currentTurnPlayerId: currentRoom.currentTurnPlayerId,
+          turnOrder: currentRoom.turnOrder,
+          turnNumber: currentRoom.turnNumber,
+          players: clonePlayerStatesForSync(currentRoom.playerStates, undefined, false),
+          scores: getScoresObject(currentRoom.scores),
+        })
+      }
+    }
+  }, 2000)
+
+  return true
+}
+
+// アクティブ全員のアクションが揃っているか判定し、揃っていればターン解決を実行
+function checkAndResolveTurn(room: Room): boolean {
+  if (room.gameState !== 'playing') return false
+
+  const activePlayers = getActivePlayers(room)
+  if (activePlayers.length <= 1) return false
+
+  const allSubmitted = activePlayers.every((id) => {
+    const state = room.playerStates.get(id)
+    return state && state.selectedAction !== null
+  })
+
+  if (!allSubmitted) return false
+
+  // 現在の親がアクティブであることを保証
+  let attackerId = room.turnOrder[room.currentTurnIndex] || room.currentTurnPlayerId
+  let attackerState = room.playerStates.get(attackerId)
+  if (!attackerState || attackerState.status !== 'active') {
+    attackerId = getNextTurnPlayerId(room)
+    attackerState = room.playerStates.get(attackerId)
+  }
+  if (!attackerState) return false
+
+  // リセット前の各プレイヤーのアクションを保存
+  const turnActions: Record<string, HandAction | null> = {}
+  room.playerStates.forEach((ps, pId) => {
+    turnActions[pId] = ps.selectedAction
+  })
+
+  let calculatedTotal = 0
+  activePlayers.forEach((id) => {
+    const st = room.playerStates.get(id)!
+    if (st.selectedAction === 'both') calculatedTotal += 2
+    else if (st.selectedAction === 'left' || st.selectedAction === 'right') calculatedTotal += 1
+  })
+
+  const resolvedTurnNumber = room.turnNumber
+  const isMatch = attackerState.selectedCall === calculatedTotal
+  let newlyFinishedPlayerId: string | null = null
+
+  if (isMatch) {
+    if (attackerState.hands.left) attackerState.hands.left = false
+    else if (attackerState.hands.right) attackerState.hands.right = false
+
+    if (getHandCount(attackerState.hands) === 0) {
+      attackerState.status = 'finished'
+      newlyFinishedPlayerId = attackerId
+      const rank = room.rankings.length + 1
+      room.rankings.push({
+        playerId: attackerId,
+        playerName: attackerState.playerName,
+        rank,
+        reason: 'finished',
+      })
+      console.log(`[Phase] 🏆 プレイヤー上がり [${room.id}]: ${attackerState.playerName} (${attackerId}) (順位: ${rank}位)`)
+    }
+  }
+
+  const nextTurnPlayerId = getNextTurnPlayerId(room)
+  room.currentTurnPlayerId = nextTurnPlayerId
+
+  const remainingActive = getActivePlayers(room)
+  let isGameOver = false
+
+  if (remainingActive.length <= 1) {
+    isGameOver = true
+    if (remainingActive.length === 1) {
+      const lastPlayerId = remainingActive[0]
+      const lastState = room.playerStates.get(lastPlayerId)!
+      lastState.status = 'finished'
+      room.rankings.push({
+        playerId: lastPlayerId,
+        playerName: lastState.playerName,
+        rank: room.rankings.length + 1,
+        reason: 'finished',
+      })
+    }
+    const firstRanker = room.rankings.find((r) => r.rank === 1)
+    if (firstRanker) {
+      const currentScore = room.scores.get(firstRanker.playerId) || 0
+      room.scores.set(firstRanker.playerId, currentScore + 1)
+    }
+    room.turnNumber += 1
+    transitionRoomPhase(room, 'game_over', 'match_finished')
+  } else {
+    room.turnNumber += 1
+    room.lastActivityAt = Date.now()
+    console.log(
+      `[Phase] ⚔️ ターン解決 [${room.id}] turn=${resolvedTurnNumber}->${room.turnNumber} call=${attackerState.selectedCall} total=${calculatedTotal} match=${isMatch} nextParent=${nextTurnPlayerId}`
+    )
+  }
+
+  // リセット前の selectedAction を保持したディープコピーでペイロードを作成
+  const turnResultPayload = {
+    roomId: room.id,
+    resolvedTurnNumber,
+    turnNumber: room.turnNumber,
+    currentCall: attackerState.selectedCall,
+    attackerPlayerId: attackerId,
+    attackerPlayerName: attackerState.playerName,
+    attackerAction: attackerState.selectedAction,
+    turnActions,
+    calculatedTotal,
+    isMatch,
+    newlyFinishedPlayerId,
+    nextTurnPlayerId,
+    playerStates: clonePlayerStates(room.playerStates),
+    scores: getScoresObject(room.scores),
+    rankings: room.rankings.map((r) => ({ ...r })),
+    isGameOver,
+  }
+
+  // ディープコピー作成後にサーバー内部状態をリセット
+  room.playerStates.forEach((ps) => {
+    ps.selectedAction = null
+    ps.selectedCall = null
+  })
+
+  io.to(room.id).emit('turn_result', turnResultPayload)
+  return true
+}
+
 // プレイヤー退出・切断処理
 function leaveAllRooms(socketId: string, explicitLeave = false) {
   removeFromQueues(socketId)
@@ -355,17 +794,19 @@ function leaveAllRooms(socketId: string, explicitLeave = false) {
           playerName: pName,
           message: `${pName} が退出しました。`,
           players: room.players,
-          playerStates: clonePlayerStates(room.playerStates),
+          playerStates: clonePlayerStatesForSync(room.playerStates, undefined, false),
         })
 
         if (room.players.length === 0) {
-          room.disconnectTimers.forEach((t) => clearTimeout(t))
+          clearRoomTimers(room)
           rooms.delete(roomId)
           console.log(`[Socket.io] 🧹 空のルームを削除しました: ${roomId}`)
         }
       } else {
         // ゲーム中の切断 (20秒猶予)
-        console.log(`[Socket.io] ⏳ プレイヤー ${pName} (${targetPlayerId}) が一時切断。20秒間の猶予タイマーを開始します [${roomId}]`)
+        console.log(
+          `[Reconnect] ⏳ 一時切断 [${roomId}] ${pName}(${targetPlayerId}) phase=${room.gameState} 20秒猶予開始`
+        )
 
         io.to(roomId).emit('opponent_reconnecting', {
           playerId: targetPlayerId,
@@ -376,50 +817,62 @@ function leaveAllRooms(socketId: string, explicitLeave = false) {
         const tId = targetPlayerId
         if (!room.disconnectTimers.has(tId)) {
           const timer = setTimeout(() => {
-            console.log(`[Socket.io] ⏰ 20秒経過: プレイヤー ${pName} (${tId}) は復帰しませんでした [${roomId}]`)
             room.disconnectTimers.delete(tId)
+            const currentRoom = rooms.get(roomId)
+            if (!currentRoom) return
+            const latestState = currentRoom.playerStates.get(tId)
+            if (!latestState || latestState.isOnline || latestState.status !== 'active') return
 
-            pState.status = 'dropped'
-            room.rankings.push({
+            console.log(`[Reconnect] ⏰ 20秒経過・タイムアウト脱落 [${roomId}] ${pName}(${tId})`)
+
+            latestState.status = 'dropped'
+            currentRoom.rankings.push({
               playerId: tId,
               playerName: pName,
               rank: 999,
               reason: 'dropped',
             })
 
-            const active = getActivePlayers(room)
+            const active = getActivePlayers(currentRoom)
             if (active.length <= 1) {
               if (active.length === 1) {
                 const survivorId = active[0]
-                const survivorState = room.playerStates.get(survivorId)
-                room.rankings.unshift({
+                const survivorState = currentRoom.playerStates.get(survivorId)
+                currentRoom.rankings.unshift({
                   playerId: survivorId,
                   playerName: survivorState?.playerName || 'プレイヤー',
                   rank: 1,
                   reason: 'finished',
                 })
               }
-              room.rankings.forEach((r, idx) => {
+              currentRoom.rankings.forEach((r, idx) => {
                 r.rank = idx + 1
               })
-              room.gameState = 'game_over'
+              transitionRoomPhase(currentRoom, 'game_over', 'player_dropped_timeout')
 
               io.to(roomId).emit('game_over_result', {
-                rankings: room.rankings.map((r) => ({ ...r })),
-                scores: getScoresObject(room.scores),
+                rankings: currentRoom.rankings.map((r) => ({ ...r })),
+                scores: getScoresObject(currentRoom.scores),
                 message: `${pName} が脱落したため試合が終了しました。`,
               })
             } else {
-              if (room.turnOrder[room.currentTurnIndex] === tId) {
-                room.currentTurnPlayerId = getNextTurnPlayerId(room)
+              if (currentRoom.turnOrder[currentRoom.currentTurnIndex] === tId) {
+                currentRoom.currentTurnPlayerId = getNextTurnPlayerId(currentRoom)
               }
               io.to(roomId).emit('player_dropped', {
                 playerId: tId,
                 playerName: pName,
                 message: `${pName} がタイムアウトにより脱落しました。`,
-                playerStates: clonePlayerStates(room.playerStates),
-                currentTurnPlayerId: room.currentTurnPlayerId,
+                playerStates: clonePlayerStatesForSync(currentRoom.playerStates, undefined, false),
+                currentTurnPlayerId: currentRoom.currentTurnPlayerId,
               })
+
+              // 脱落により残りのアクティブプレイヤー全員の入力が既に揃っていた場合のデッドロック防止
+              if (currentRoom.gameState === 'deciding_turn') {
+                checkAndFinalizeTurnPreference(currentRoom)
+              } else if (currentRoom.gameState === 'playing') {
+                checkAndResolveTurn(currentRoom)
+              }
             }
           }, 20000)
 
@@ -490,8 +943,10 @@ io.on('connection', (socket) => {
       turnOrder: [],
       currentTurnIndex: 0,
       currentTurnPlayerId: playerId,
+      turnNumber: 0,
       createdAt: new Date(),
       lastActivityAt: now,
+      phaseUpdatedAt: now,
       gameState: 'waiting',
       playerStates: new Map([
         [
@@ -523,7 +978,7 @@ io.on('connection', (socket) => {
     socket.emit('room_created', {
       roomId,
       players: room.players,
-      playerStates: clonePlayerStates(room.playerStates),
+      playerStates: clonePlayerStatesForSync(room.playerStates, playerId, false),
     })
   })
 
@@ -544,7 +999,14 @@ io.on('connection', (socket) => {
       return
     }
 
+    // すでにこの部屋の参加者だった場合は、進行中でも安全に再同期へ誘導
     if (room.gameState !== 'waiting') {
+      const existingState = room.playerStates.get(playerId)
+      if (existingState) {
+        rebindSocketToPlayer(socket, room, existingState, playerName, 'join_room_existing')
+        sendRoomSync(socket, room, playerId, 'join_room_resync')
+        return
+      }
       socket.emit('room_error', { message: 'この部屋はすでにゲームが開始されています。' })
       return
     }
@@ -554,11 +1016,13 @@ io.on('connection', (socket) => {
       return
     }
 
-    leaveAllRooms(socket.id, true)
-
-    if (!room.players.includes(playerId)) {
+    // すでに別ルームにいた場合のみ離脱（同じ部屋への再参加で自分を消さないようにチェック）
+    const alreadyInThisRoom = room.players.includes(playerId)
+    if (!alreadyInThisRoom) {
+      leaveAllRooms(socket.id, true)
       room.players.push(playerId)
     }
+
     room.lastActivityAt = Date.now()
     socket.join(roomId)
 
@@ -582,17 +1046,27 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('room_joined', {
       roomId,
       players: room.players,
-      playerStates: clonePlayerStates(room.playerStates),
+      playerStates: clonePlayerStatesForSync(room.playerStates, undefined, false),
     })
   })
 
   // ホストによるゲーム開始操作 (プライベートマッチ用、2人以上)
-  socket.on('start_private_game', (data: { roomId: string }) => {
-    const { roomId } = data
-    const room = rooms.get(roomId)
+  socket.on('start_private_game', (data: { roomId: string; playerId?: string }) => {
+    const { roomId, playerId } = data || {}
+    const { room, pState } = findRoomAndPlayer(socket, roomId, playerId)
 
-    if (!room || room.gameState !== 'waiting') {
-      socket.emit('room_error', { message: 'ゲームを開始できません。' })
+    if (!room) {
+      socket.emit('room_error', { message: '部屋が見つかりません。' })
+      return
+    }
+
+    if (pState) {
+      rebindSocketToPlayer(socket, room, pState, undefined, 'start_private_game')
+    }
+
+    if (room.gameState !== 'waiting') {
+      console.log(`[Repair] 🛠️ フェーズ不一致修復 [${room.id}] event=start_private_game currentPhase=${room.gameState}`)
+      sendRoomSync(socket, room, pState?.playerId, 'phase_mismatch_repair')
       return
     }
 
@@ -601,69 +1075,69 @@ io.on('connection', (socket) => {
       return
     }
 
-    room.gameState = 'deciding_turn'
-    room.lastActivityAt = Date.now()
+    transitionRoomPhase(room, 'deciding_turn', 'private_host_started')
 
-    console.log(`[Socket.io] 🚀 プライベートマッチ開始 [${roomId}] (参加人数: ${room.players.length}人)`)
-
-    io.to(roomId).emit('match_found', {
-      roomId,
+    io.to(room.id).emit('match_found', {
+      roomId: room.id,
+      gameState: room.gameState,
       players: room.players,
       maxPlayers: room.maxPlayers,
-      playerStates: clonePlayerStates(room.playerStates),
+      playerStates: clonePlayerStatesForSync(room.playerStates, undefined, false),
     })
   })
 
+  // Single Source of Truth 完全同期イベント (request_room_sync)
+  socket.on(
+    'request_room_sync',
+    (data?: { roomId?: string; playerId?: string; playerName?: string; reason?: string }) => {
+      const { roomId, playerId, playerName, reason } = data || {}
+      const { room, pState } = findRoomAndPlayer(socket, roomId, playerId)
+
+      if (!room || !pState) {
+        console.log(
+          `[Sync] ❌ room_sync 失敗: roomId=${roomId || '-'} playerId=${playerId || '-'} reason=${reason || '-'}`
+        )
+        socket.emit('room_sync_not_found', {
+          roomId,
+          message: '部屋が存在しないか、有効期限が切れています。',
+        })
+        return
+      }
+
+      rebindSocketToPlayer(socket, room, pState, playerName, reason || 'request_room_sync')
+
+      // 念のため取りこぼしによる未遷移がないかチェック
+      if (room.gameState === 'deciding_turn') {
+        checkAndFinalizeTurnPreference(room)
+      } else if (room.gameState === 'playing') {
+        checkAndResolveTurn(room)
+      }
+
+      sendRoomSync(socket, room, pState.playerId, reason || 'request_room_sync')
+    }
+  )
+
   // リロード後の復帰リクエスト (rejoin_room)
-  socket.on('rejoin_room', (data: { roomId: string; playerId: string; playerName?: string }) => {
-    const { roomId, playerId, playerName } = data
-    const room = rooms.get(roomId)
+  socket.on('rejoin_room', (data: { roomId?: string; playerId?: string; playerName?: string }) => {
+    const { roomId, playerId, playerName } = data || {}
+    const { room, pState } = findRoomAndPlayer(socket, roomId, playerId)
 
-    if (room && room.players.includes(playerId)) {
-      console.log(`[Socket.io] 🔄 リロード復帰成功: ルーム ${roomId}, プレイヤー ${playerId}`)
-      room.lastActivityAt = Date.now()
+    if (room && pState) {
+      rebindSocketToPlayer(socket, room, pState, playerName, 'rejoin_room')
 
-      const timer = room.disconnectTimers.get(playerId)
-      if (timer) {
-        clearTimeout(timer)
-        room.disconnectTimers.delete(playerId)
+      if (room.gameState === 'deciding_turn') {
+        checkAndFinalizeTurnPreference(room)
+      } else if (room.gameState === 'playing') {
+        checkAndResolveTurn(room)
       }
 
-      socket.join(roomId)
-      const pState = room.playerStates.get(playerId)
-      if (pState) {
-        pState.socketId = socket.id
-        pState.isOnline = true
-        if (playerName) {
-          pState.playerName = sanitizePlayerName(playerName)
-        }
-        if (pState.status === 'dropped') {
-          pState.status = 'active'
-          room.rankings = room.rankings.filter((r) => r.playerId !== playerId)
-        }
-      }
-
-      const clonedStates = clonePlayerStates(room.playerStates)
-
-      socket.emit('rejoin_success', {
-        roomId,
-        gameState: room.gameState,
-        currentTurnPlayerId: room.turnOrder[room.currentTurnIndex] || room.currentTurnPlayerId,
-        turnOrder: room.turnOrder,
-        playerStates: clonedStates,
-        scores: getScoresObject(room.scores),
-        rankings: room.rankings.map((r) => ({ ...r })),
-      })
-
-      const displayName = pState?.playerName || 'プレイヤー'
-      socket.to(roomId).emit('opponent_reconnected', {
-        playerId,
-        playerName: displayName,
-        message: `${displayName} が再接続しました！`,
-        playerStates: clonedStates,
-      })
+      const payload = buildRoomSyncPayload(room, pState.playerId, 'rejoin_room')
+      console.log(
+        `[Reconnect] ✅ rejoin_success [${room.id}] player=${pState.playerId} phase=${room.gameState} turn=${room.turnNumber}`
+      )
+      socket.emit('rejoin_success', payload)
     } else {
-      console.log(`[Socket.io] ❌ リロード復帰失敗: ルーム ${roomId} は存在しません。`)
+      console.log(`[Reconnect] ❌ リロード復帰失敗: roomId=${roomId || '-'} playerId=${playerId || '-'}`)
       socket.emit('rejoin_failed', {
         message: '部屋が存在しないか、有効期限が切れています。',
       })
@@ -674,111 +1148,55 @@ io.on('connection', (socket) => {
   socket.on(
     'submit_turn_preference',
     (data: { roomId?: string; playerId?: string; preference: number }) => {
-      const { preference } = data
-      let roomId = data?.roomId
-      let playerId = data?.playerId
+      const { preference } = data || {}
+      const { room, pState } = findRoomAndPlayer(socket, data?.roomId, data?.playerId)
 
-      let room = roomId ? rooms.get(roomId) : undefined
       if (!room) {
-        for (const r of rooms.values()) {
-          if (r.playerStates.has(playerId || '') || r.players.some((pId) => r.playerStates.get(pId)?.socketId === socket.id)) {
-            room = r
-            roomId = r.id
-            break
-          }
-        }
+        socket.emit('room_sync_not_found', {
+          roomId: data?.roomId,
+          message: '部屋が存在しないか、有効期限が切れています。',
+        })
+        return
       }
 
-      if (!room || room.gameState !== 'deciding_turn') return
+      if (pState) {
+        rebindSocketToPlayer(socket, room, pState, undefined, 'submit_turn_preference')
+      }
 
+      // フェーズ不一致時は黙殺せず最新ルーム状態を返して自動修復
+      if (room.gameState !== 'deciding_turn') {
+        console.log(
+          `[Repair] 🛠️ フェーズ不一致修復 [${room.id}] event=submit_turn_preference currentPhase=${room.gameState} player=${pState?.playerId || socket.id}`
+        )
+        sendRoomSync(socket, room, pState?.playerId, 'phase_mismatch_repair')
+        return
+      }
+
+      if (!pState || pState.status !== 'active') {
+        sendRoomSync(socket, room, pState?.playerId, 'inactive_player_sync')
+        return
+      }
+
+      // 重複送信時は遷移チェックを行い、未遷移なら現在状態を返す
+      if (pState.preference !== null) {
+        const transitioned = checkAndFinalizeTurnPreference(room)
+        if (!transitioned) {
+          sendRoomSync(socket, room, pState.playerId, 'duplicate_preference')
+        }
+        return
+      }
+
+      const numPlayers = Math.max(2, room.players.length)
+      const normalizedPref =
+        typeof preference === 'number' && preference >= 1 && preference <= numPlayers ? preference : 1
+
+      pState.preference = normalizedPref
       room.lastActivityAt = Date.now()
+      console.log(`[Phase] 🗳️ 希望順位受理 [${room.id}] (${pState.playerName}): ${normalizedPref}`)
 
-      let pState = playerId ? room.playerStates.get(playerId) : undefined
-      if (!pState) {
-        room.playerStates.forEach((ps) => {
-          if (ps.socketId === socket.id) pState = ps
-        })
-      }
-
-      if (!pState || pState.preference !== null) return
-
-      pState.preference = preference
-      console.log(`[Socket.io] 🗳️ 希望順位受信 [${room.id}] (${pState.playerName}): ${preference}`)
-
-      const allSubmitted = room.players.every((id) => {
-        const state = room.playerStates.get(id)
-        return state && state.preference !== null
-      })
-
-      if (allSubmitted) {
-        console.log(`[Socket.io] 📊 全員の希望順位が揃ったため順番を確定します [${room.id}]`)
-
-        const numPlayers = room.players.length
-        const assignedOrder: string[] = new Array(numPlayers).fill('')
-        const rankCounts = new Map<number, string[]>()
-
-        room.players.forEach((pId) => {
-          const pref = room.playerStates.get(pId)?.preference || 1
-          if (!rankCounts.has(pref)) rankCounts.set(pref, [])
-          rankCounts.get(pref)!.push(pId)
-        })
-
-        const unassignedPlayers: string[] = []
-
-        rankCounts.forEach((pIds, rank) => {
-          if (pIds.length === 1) {
-            const pId = pIds[0]
-            const idx = rank - 1
-            if (idx >= 0 && idx < numPlayers && !assignedOrder[idx]) {
-              assignedOrder[idx] = pId
-            } else {
-              unassignedPlayers.push(pId)
-            }
-          } else {
-            pIds.forEach((pId) => unassignedPlayers.push(pId))
-          }
-        })
-
-        const availableIndices: number[] = []
-        for (let i = 0; i < numPlayers; i++) {
-          if (!assignedOrder[i]) availableIndices.push(i)
-        }
-
-        availableIndices.sort(() => Math.random() - 0.5)
-        unassignedPlayers.sort(() => Math.random() - 0.5)
-
-        unassignedPlayers.forEach((pId, idx) => {
-          const targetIdx = availableIndices[idx]
-          assignedOrder[targetIdx] = pId
-        })
-
-        room.turnOrder = assignedOrder
-        room.currentTurnIndex = 0
-        room.gameState = 'playing'
-        room.currentTurnPlayerId = room.turnOrder[0]
-
-        console.log(`[Socket.io] 🎯 順番確定 [${room.id}]: ${room.turnOrder.join(' -> ')} (先攻: ${room.currentTurnPlayerId})`)
-
-        io.to(room.id).emit('turn_preference_result', {
-          roomId: room.id,
-          turnOrder: room.turnOrder,
-          firstPlayerId: room.currentTurnPlayerId,
-          playerStates: clonePlayerStates(room.playerStates),
-          scores: getScoresObject(room.scores),
-        })
-
-        setTimeout(() => {
-          const currentRoom = rooms.get(room.id)
-          if (currentRoom && currentRoom.gameState === 'playing') {
-            io.to(room.id).emit('game_start', {
-              roomId: room.id,
-              currentTurnPlayerId: room.currentTurnPlayerId,
-              turnOrder: room.turnOrder,
-              players: clonePlayerStates(room.playerStates),
-              scores: getScoresObject(room.scores),
-            })
-          }
-        }, 2000)
+      const transitioned = checkAndFinalizeTurnPreference(room)
+      if (!transitioned) {
+        sendRoomSync(socket, room, pState.playerId, 'preference_accepted')
       }
     }
   )
@@ -792,40 +1210,59 @@ io.on('connection', (socket) => {
       action: HandAction
       call: number | null
     }) => {
-      const { action, call } = data
-      let roomId = data?.roomId
-      let playerId = data?.playerId
+      const { action, call } = data || {}
+      const { room, pState } = findRoomAndPlayer(socket, data?.roomId, data?.playerId)
 
-      let room = roomId ? rooms.get(roomId) : undefined
       if (!room) {
-        for (const r of rooms.values()) {
-          if (r.players.some((pId) => r.playerStates.get(pId)?.socketId === socket.id)) {
-            room = r
-            roomId = r.id
-            break
-          }
-        }
-      }
-
-      if (!room || room.gameState !== 'playing') return
-
-      room.lastActivityAt = Date.now()
-
-      let pState = playerId ? room.playerStates.get(playerId) : undefined
-      if (!pState) {
-        room.playerStates.forEach((ps) => {
-          if (ps.socketId === socket.id) pState = ps
+        socket.emit('room_sync_not_found', {
+          roomId: data?.roomId,
+          message: '部屋が存在しないか、有効期限が切れています。',
         })
+        return
       }
 
-      if (!pState || pState.status !== 'active') return
-      if (pState.selectedAction !== null) return
+      if (pState) {
+        rebindSocketToPlayer(socket, room, pState, undefined, 'submit_action')
+      }
 
-      if (action === 'left' && !pState.hands.left) return
-      if (action === 'right' && !pState.hands.right) return
-      if (action === 'both' && (!pState.hands.left || !pState.hands.right)) return
+      // フェーズ不一致時は黙殺せず最新ルーム状態を返して自動修復
+      if (room.gameState !== 'playing') {
+        console.log(
+          `[Repair] 🛠️ フェーズ不一致修復 [${room.id}] event=submit_action currentPhase=${room.gameState} player=${pState?.playerId || socket.id}`
+        )
+        sendRoomSync(socket, room, pState?.playerId, 'phase_mismatch_repair')
+        return
+      }
 
-      const currentParentId = room.turnOrder[room.currentTurnIndex]
+      if (!pState || pState.status !== 'active') {
+        sendRoomSync(socket, room, pState?.playerId, 'inactive_player_sync')
+        return
+      }
+
+      // 重複送信時は取りこぼし解決チェック＋状態返却
+      if (pState.selectedAction !== null) {
+        const resolved = checkAndResolveTurn(room)
+        if (!resolved) {
+          sendRoomSync(socket, room, pState.playerId, 'duplicate_action')
+        }
+        return
+      }
+
+      // 無効な指指定も修復同期を返却
+      if (
+        (action === 'left' && !pState.hands.left) ||
+        (action === 'right' && !pState.hands.right) ||
+        (action === 'both' && (!pState.hands.left || !pState.hands.right))
+      ) {
+        console.log(
+          `[Repair] 🛠️ 無効な指選択を拒否し再同期 [${room.id}] player=${pState.playerId} action=${action} hands=${JSON.stringify(pState.hands)}`
+        )
+        socket.emit('action_error', { message: '選択した指はすでにありません。画面を最新状態に同期しました。' })
+        sendRoomSync(socket, room, pState.playerId, 'invalid_hand_repair')
+        return
+      }
+
+      const currentParentId = room.turnOrder[room.currentTurnIndex] || room.currentTurnPlayerId
       const isAttacker = pState.playerId === currentParentId
       let validatedCall: number | null = null
 
@@ -839,6 +1276,7 @@ io.on('connection', (socket) => {
 
         if (typeof call !== 'number' || call < 0 || call > totalActiveFingers) {
           socket.emit('action_error', { message: `予想コール数は 0〜${totalActiveFingers} の間で指定してください。` })
+          sendRoomSync(socket, room, pState.playerId, 'invalid_call_repair')
           return
         }
         validatedCall = call
@@ -846,167 +1284,89 @@ io.on('connection', (socket) => {
 
       pState.selectedAction = action
       pState.selectedCall = validatedCall
+      room.lastActivityAt = Date.now()
 
-      console.log(`[Socket.io] 📩 アクション受理 [${room.id}] (${pState.playerName}): action=${action}, call=${validatedCall}`)
+      console.log(
+        `[Phase] 📩 アクション受理 [${room.id}] turn=${room.turnNumber} (${pState.playerName}): action=${action}, call=${validatedCall}`
+      )
 
       socket.to(room.id).emit('opponent_ready', { playerId: pState.playerId })
 
-      const activePlayers = getActivePlayers(room)
-      const allSubmitted = activePlayers.every((id) => {
-        const state = room.playerStates.get(id)
-        return state && state.selectedAction !== null
-      })
-
-      if (allSubmitted) {
-        const attackerId = room.turnOrder[room.currentTurnIndex]
-        const attackerState = room.playerStates.get(attackerId)!
-
-        // リセット前の各プレイヤーのアクションを保存
-        const turnActions: Record<string, HandAction | null> = {}
-        room.playerStates.forEach((ps, pId) => {
-          turnActions[pId] = ps.selectedAction
-        })
-
-        let calculatedTotal = 0
-        activePlayers.forEach((id) => {
-          const st = room.playerStates.get(id)!
-          if (st.selectedAction === 'both') calculatedTotal += 2
-          else if (st.selectedAction === 'left' || st.selectedAction === 'right') calculatedTotal += 1
-        })
-
-        const isMatch = attackerState.selectedCall === calculatedTotal
-        let newlyFinishedPlayerId: string | null = null
-
-        if (isMatch) {
-          if (attackerState.hands.left) attackerState.hands.left = false
-          else if (attackerState.hands.right) attackerState.hands.right = false
-
-          if (getHandCount(attackerState.hands) === 0) {
-            attackerState.status = 'finished'
-            newlyFinishedPlayerId = attackerId
-            const rank = room.rankings.length + 1
-            room.rankings.push({
-              playerId: attackerId,
-              playerName: attackerState.playerName,
-              rank,
-              reason: 'finished',
-            })
-            console.log(`[Socket.io] 🏆 プレイヤー上がり: ${attackerState.playerName} (${attackerId}) (順位: ${rank}位)`)
-          }
-        }
-
-        const nextTurnPlayerId = getNextTurnPlayerId(room)
-        room.currentTurnPlayerId = nextTurnPlayerId
-
-        const remainingActive = getActivePlayers(room)
-        let isGameOver = false
-
-        if (remainingActive.length <= 1) {
-          isGameOver = true
-          room.gameState = 'game_over'
-          if (remainingActive.length === 1) {
-            const lastPlayerId = remainingActive[0]
-            const lastState = room.playerStates.get(lastPlayerId)!
-            lastState.status = 'finished'
-            room.rankings.push({
-              playerId: lastPlayerId,
-              playerName: lastState.playerName,
-              rank: room.rankings.length + 1,
-              reason: 'finished',
-            })
-          }
-          const firstRanker = room.rankings.find((r) => r.rank === 1)
-          if (firstRanker) {
-            const currentScore = room.scores.get(firstRanker.playerId) || 0
-            room.scores.set(firstRanker.playerId, currentScore + 1)
-          }
-        }
-
-        // リセット前の selectedAction を保持したディープコピーでペイロードを作成
-        const turnResultPayload = {
-          currentCall: attackerState.selectedCall,
-          attackerPlayerId: attackerId,
-          attackerPlayerName: attackerState.playerName,
-          attackerAction: attackerState.selectedAction,
-          turnActions,
-          calculatedTotal,
-          isMatch,
-          newlyFinishedPlayerId,
-          nextTurnPlayerId,
-          playerStates: clonePlayerStates(room.playerStates),
-          scores: getScoresObject(room.scores),
-          rankings: room.rankings.map((r) => ({ ...r })),
-          isGameOver,
-        }
-
-        // ディープコピー作成後にサーバー内部状態をリセット
-        room.playerStates.forEach((ps) => {
-          ps.selectedAction = null
-          ps.selectedCall = null
-        })
-
-        io.to(room.id).emit('turn_result', turnResultPayload)
+      const resolved = checkAndResolveTurn(room)
+      if (!resolved) {
+        sendRoomSync(socket, room, pState.playerId, 'action_accepted')
       }
     }
   )
 
   // リマッチ（連戦）リクエスト
   socket.on('request_rematch', (data: { roomId?: string; playerId?: string }) => {
-    let roomId = data?.roomId
-    let playerId = data?.playerId
+    const { room, pState } = findRoomAndPlayer(socket, data?.roomId, data?.playerId)
 
-    let room = roomId ? rooms.get(roomId) : undefined
     if (!room) {
-      for (const r of rooms.values()) {
-        if (r.players.some((pId) => r.playerStates.get(pId)?.socketId === socket.id)) {
-          room = r
-          roomId = r.id
-          break
-        }
-      }
-    }
-
-    if (!room || room.gameState !== 'game_over') return
-
-    let targetPlayerId = playerId
-    if (!targetPlayerId) {
-      room.playerStates.forEach((ps, pId) => {
-        if (ps.socketId === socket.id) targetPlayerId = pId
+      socket.emit('room_sync_not_found', {
+        roomId: data?.roomId,
+        message: '部屋が存在しないか、有効期限が切れています。',
       })
+      return
     }
 
+    if (pState) {
+      rebindSocketToPlayer(socket, room, pState, undefined, 'request_rematch')
+    }
+
+    if (room.gameState !== 'game_over') {
+      console.log(
+        `[Repair] 🛠️ フェーズ不一致修復 [${room.id}] event=request_rematch currentPhase=${room.gameState} player=${pState?.playerId || socket.id}`
+      )
+      sendRoomSync(socket, room, pState?.playerId, 'phase_mismatch_repair')
+      return
+    }
+
+    const targetPlayerId = pState?.playerId || data?.playerId
     if (!targetPlayerId) return
 
     room.rematchRequests.add(targetPlayerId)
-    console.log(`[Socket.io] 🔄 リマッチ希望 [${room.id}] (${targetPlayerId}). 合計: ${room.rematchRequests.size}/${room.players.length}`)
+    room.lastActivityAt = Date.now()
+    console.log(
+      `[Phase] 🔄 リマッチ希望 [${room.id}] (${targetPlayerId}). 合計: ${room.rematchRequests.size}/${room.players.length}`
+    )
 
-    if (room.rematchRequests.size >= room.players.length || (room.players.length === 2 && room.rematchRequests.size >= 2)) {
+    if (room.rematchRequests.size >= room.players.length && room.players.length >= 2) {
       room.rematchRequests.clear()
-      room.gameState = 'playing'
       room.rankings = []
+      if (room.preferenceStartTimer) {
+        clearTimeout(room.preferenceStartTimer)
+        room.preferenceStartTimer = undefined
+      }
 
-      room.turnOrder.sort(() => Math.random() - 0.5)
+      room.turnOrder = [...room.players].sort(() => Math.random() - 0.5)
       room.currentTurnIndex = 0
-      room.currentTurnPlayerId = room.turnOrder[0]
+      room.currentTurnPlayerId = room.turnOrder[0] || ''
+      room.turnNumber = 1
 
-      room.playerStates.forEach((pState) => {
-        pState.hands = { left: true, right: true }
-        pState.selectedAction = null
-        pState.selectedCall = null
-        pState.status = 'active'
+      room.playerStates.forEach((ps) => {
+        ps.hands = { left: true, right: true }
+        ps.selectedAction = null
+        ps.selectedCall = null
+        ps.preference = null
+        ps.status = 'active'
       })
 
-      console.log(`[Socket.io] ⚡ リマッチ成立！ [${room.id}]`)
+      transitionRoomPhase(room, 'playing', 'rematch_started')
 
       io.to(room.id).emit('game_start', {
         roomId: room.id,
+        gameState: room.gameState,
         currentTurnPlayerId: room.currentTurnPlayerId,
         turnOrder: room.turnOrder,
-        players: clonePlayerStates(room.playerStates),
+        turnNumber: room.turnNumber,
+        players: clonePlayerStatesForSync(room.playerStates, undefined, false),
         scores: getScoresObject(room.scores),
       })
     } else {
       socket.to(room.id).emit('rematch_waiting', { requesterPlayerId: targetPlayerId })
+      sendRoomSync(socket, room, targetPlayerId, 'rematch_requested')
     }
   })
 

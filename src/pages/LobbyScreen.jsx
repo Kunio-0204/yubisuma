@@ -1,11 +1,12 @@
-import { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useState, useEffect, useRef, useCallback } from 'react'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { Plus, Key, Copy, Check, Users, RefreshCw, AlertCircle, Play } from 'lucide-react'
 import { socket } from '../lib/socket'
 import { getPlayerId, getPlayerName, setCurrentRoomId, clearCurrentRoomId } from '../lib/player'
 
 function LobbyScreen() {
   const navigate = useNavigate()
+  const location = useLocation()
   const myId = getPlayerId()
   const [activeTab, setActiveTab] = useState('create') // 'create' | 'join'
   const [passcode, setPasscode] = useState('')
@@ -21,44 +22,82 @@ function LobbyScreen() {
 
   const timeoutRef = useRef(null)
   const isMatchedRef = useRef(false)
+  const passcodeRef = useRef('')
+  const hasAutoCreatedRef = useRef(false)
 
-  const clearResponseTimeout = () => {
+  useEffect(() => {
+    passcodeRef.current = passcode
+  }, [passcode])
+
+  const clearResponseTimeout = useCallback(() => {
     if (timeoutRef.current) {
       clearTimeout(timeoutRef.current)
       timeoutRef.current = null
     }
-  }
+  }, [])
 
-  const startResponseTimeout = () => {
+  const startResponseTimeout = useCallback(() => {
     clearResponseTimeout()
     setIsSubmitting(true)
     timeoutRef.current = setTimeout(() => {
       setIsSubmitting(false)
       setErrorMessage('サーバーから応答がありません。時間をおいて再度お試しください。')
     }, 5000)
-  }
+  }, [clearResponseTimeout])
 
   // 画面離脱時（戻るボタン等で対戦開始せずに抜けた場合）のクリーンアップ
   useEffect(() => {
     return () => {
+      clearResponseTimeout()
       if (!isMatchedRef.current) {
         socket.emit('leave_room')
         clearCurrentRoomId()
       }
     }
-  }, [])
+  }, [clearResponseTimeout])
 
+  // Socket イベントリスナーはマウント中に再登録されないよう分離（match_found 取りこぼし防止）
   useEffect(() => {
     const currentMyId = getPlayerId()
-    if (activeTab === 'create' && !passcode) {
-      startResponseTimeout()
-      socket.emit('create_room', { playerId: currentMyId, playerName: getPlayerName() })
+
+    const goToOnlinePlay = (data) => {
+      clearResponseTimeout()
+      setIsSubmitting(false)
+      isMatchedRef.current = true
+      setCurrentRoomId(data.roomId)
+      navigate(
+        { pathname: '/play/online', search: location.search },
+        {
+          state: {
+            roomId: data.roomId,
+            gameState: data.gameState || data.phase || 'deciding_turn',
+            players: data.players || [],
+            playerStates: data.playerStates || [],
+          },
+        }
+      )
+    }
+
+    const requestLobbySync = (reason) => {
+      const currentCode = passcodeRef.current
+      if (!currentCode || isMatchedRef.current) return
+      if (!socket.connected) {
+        socket.connect()
+        return
+      }
+      socket.emit('request_room_sync', {
+        roomId: currentCode,
+        playerId: getPlayerId(),
+        playerName: getPlayerName(),
+        reason,
+      })
     }
 
     function onRoomCreated({ roomId, players, playerStates }) {
       clearResponseTimeout()
       setIsSubmitting(false)
       setPasscode(roomId)
+      setCurrentRoomId(roomId)
       setRoomPlayers(players || [currentMyId])
       setRoomPlayerStates(playerStates || [])
       setIsHost(true)
@@ -69,29 +108,41 @@ function LobbyScreen() {
       clearResponseTimeout()
       setIsSubmitting(false)
       setPasscode(roomId)
+      setCurrentRoomId(roomId)
       setRoomPlayers(players || [])
       setRoomPlayerStates(playerStates || [])
-      // 自分がホスト（先頭プレイヤー）かどうか
       const hostCheck = Boolean(players && players[0] === currentMyId)
       setIsHost(hostCheck)
-      // 参加成功後は待機ビュー（参加者一覧＆開始待ち）へ切り替え
       setActiveTab('create')
       setErrorMessage('')
     }
 
     function onMatchFound(data) {
+      console.log('🟢 プライベートマッチ開始！対戦画面へ移動します:', data.roomId)
+      goToOnlinePlay(data)
+    }
+
+    function onRoomSync(data) {
+      if (!data?.roomId) return
+      const phase = data.phase || data.gameState
+      if (phase && phase !== 'waiting') {
+        console.log('🔄 ロビー再同期により進行中の試合へ自動復帰します:', data.roomId, phase)
+        goToOnlinePlay(data)
+        return
+      }
       clearResponseTimeout()
       setIsSubmitting(false)
-      isMatchedRef.current = true
-      console.log('🟢 プライベートマッチ開始！対戦画面へ移動します:', data.roomId)
+      setPasscode(data.roomId)
       setCurrentRoomId(data.roomId)
-      navigate('/play/online', {
-        state: {
-          roomId: data.roomId,
-          players: data.players || [],
-          playerStates: data.playerStates || [],
-        },
-      })
+      if (Array.isArray(data.players)) {
+        setRoomPlayers(data.players)
+        setIsHost(data.players[0] === currentMyId)
+      }
+      if (Array.isArray(data.playerStates)) {
+        setRoomPlayerStates(data.playerStates)
+      }
+      setActiveTab('create')
+      setErrorMessage('')
     }
 
     function onOpponentLeft({ players, playerStates }) {
@@ -110,21 +161,52 @@ function LobbyScreen() {
       setErrorMessage(message)
     }
 
+    function onConnect() {
+      requestLobbySync('lobby_connect')
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        requestLobbySync('lobby_visibility')
+      }
+    }
+
+    function onPageShow() {
+      requestLobbySync('lobby_pageshow')
+    }
+
     socket.on('room_created', onRoomCreated)
     socket.on('room_joined', onRoomJoined)
     socket.on('match_found', onMatchFound)
+    socket.on('room_sync', onRoomSync)
+    socket.on('rejoin_success', onRoomSync)
     socket.on('opponent_left', onOpponentLeft)
     socket.on('room_error', onRoomError)
+    socket.on('connect', onConnect)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pageshow', onPageShow)
+
+    // 初回マウント時のみ自動で部屋を作成
+    if (!hasAutoCreatedRef.current) {
+      hasAutoCreatedRef.current = true
+      startResponseTimeout()
+      socket.emit('create_room', { playerId: currentMyId, playerName: getPlayerName() })
+    }
 
     return () => {
       clearResponseTimeout()
       socket.off('room_created', onRoomCreated)
       socket.off('room_joined', onRoomJoined)
       socket.off('match_found', onMatchFound)
+      socket.off('room_sync', onRoomSync)
+      socket.off('rejoin_success', onRoomSync)
       socket.off('opponent_left', onOpponentLeft)
       socket.off('room_error', onRoomError)
+      socket.off('connect', onConnect)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pageshow', onPageShow)
     }
-  }, [activeTab, passcode, navigate])
+  }, [navigate, location.search, clearResponseTimeout, startResponseTimeout])
 
   const handleCopy = () => {
     if (!passcode) return
@@ -152,7 +234,7 @@ function LobbyScreen() {
 
   const handleStartGame = () => {
     if (!passcode || roomPlayers.length < 2) return
-    socket.emit('start_private_game', { roomId: passcode })
+    socket.emit('start_private_game', { roomId: passcode, playerId: getPlayerId() })
   }
 
   const handleTabChange = (tab) => {

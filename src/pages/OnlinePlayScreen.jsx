@@ -1,12 +1,20 @@
+import { useLocation } from 'react-router-dom'
 import { useOnlineGameLogic } from '../hooks/useOnlineGameLogic'
 import PlayingScreen from '../components/game/PlayingScreen'
 import ResultScreen from '../components/game/ResultScreen'
 import { AlertTriangle, Users, CheckCircle2, RefreshCw, Trophy } from 'lucide-react'
 
+function formatSyncTime(date) {
+  if (!date) return '--:--:--'
+  return date.toLocaleTimeString('ja-JP', { hour12: false })
+}
+
 function OnlinePlayScreen() {
+  const location = useLocation()
   const { state, actions } = useOnlineGameLogic()
   const { playerStates, turnCutinMsg } = state
 
+  const isDebugMode = new URLSearchParams(location.search).get('debug') === '1'
   const numPlayers = playerStates.length > 0 ? playerStates.length : 2
 
   return (
@@ -94,6 +102,29 @@ function OnlinePlayScreen() {
       {/* 最終リザルト画面 */}
       {state.gameState === 'game_over' && (
         <ResultScreen state={state} onRestart={actions.handleStartGame} />
+      )}
+
+      {/* スマホ実機向けデバッグオーバーレイ (?debug=1 時のみ表示) */}
+      {isDebugMode && (
+        <div className="debug-sync-panel" role="status" aria-live="polite">
+          <div className="debug-sync-row">
+            <span>conn: <b>{state.socketConnected ? 'ON' : 'OFF'}</b></span>
+            <span>room: <b>{state.roomId || '-'}</b></span>
+            <span>phase: <b>{state.gameState}{state.animPhase !== 'none' ? `/${state.animPhase}` : ''}</b></span>
+          </div>
+          <div className="debug-sync-row">
+            <span>id: <b>{state.myPlayerId ? state.myPlayerId.slice(0, 12) : '-'}</b></span>
+            <span>lastSync: <b>{formatSyncTime(state.lastSyncAt)}</b>{state.lastSyncReason ? ` (${state.lastSyncReason})` : ''}</span>
+            <button
+              type="button"
+              className="debug-sync-btn"
+              onClick={actions.handleManualSync}
+            >
+              <RefreshCw size={12} />
+              <span>再同期</span>
+            </button>
+          </div>
+        </div>
       )}
     </div>
   )

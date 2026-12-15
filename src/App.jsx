@@ -15,7 +15,7 @@ import { WifiOff } from 'lucide-react'
 import './App.css'
 
 function App() {
-  const [isDisconnected, setIsDisconnected] = useState(false)
+  const [isDisconnected, setIsDisconnected] = useState(!socket.connected)
 
   useEffect(() => {
     function onConnect() {
@@ -43,20 +43,41 @@ function App() {
       setIsDisconnected(true)
     }
 
+    function ensureSocketConnected() {
+      if (socket.disconnected) {
+        console.log('🔄 フォアグラウンド復帰を検出: ソケット再接続を試行します')
+        socket.connect()
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        ensureSocketConnected()
+      }
+    }
+
+    function onPageShow() {
+      ensureSocketConnected()
+    }
+
+    function onWindowOnline() {
+      ensureSocketConnected()
+    }
+
     socket.on('connect', onConnect)
     socket.on('disconnect', onDisconnect)
     socket.on('connect_error', onConnectError)
-
-    if (socket.connected) {
-      setIsDisconnected(false)
-    } else {
-      setIsDisconnected(true)
-    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('online', onWindowOnline)
 
     return () => {
       socket.off('connect', onConnect)
       socket.off('disconnect', onDisconnect)
       socket.off('connect_error', onConnectError)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('online', onWindowOnline)
     }
   }, [])
 
