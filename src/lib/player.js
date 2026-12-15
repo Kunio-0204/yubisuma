@@ -37,3 +37,22 @@ export const setCurrentRoomId = (roomId) => {
 export const clearCurrentRoomId = () => {
   sessionStorage.removeItem('yubisuma_current_room_id')
 }
+
+export const syncDebugModeFromSearch = (search) => {
+  const params = new URLSearchParams(search || '')
+  const debugParam = params.get('debug')
+  if (debugParam === '1') {
+    sessionStorage.setItem('yubisuma_debug', '1')
+  } else if (debugParam === '0') {
+    sessionStorage.removeItem('yubisuma_debug')
+  }
+  return isDebugModeEnabled(search)
+}
+
+export const isDebugModeEnabled = (search) => {
+  const params = new URLSearchParams(search || '')
+  const debugParam = params.get('debug')
+  if (debugParam === '1') return true
+  if (debugParam === '0') return false
+  return sessionStorage.getItem('yubisuma_debug') === '1'
+}

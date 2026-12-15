@@ -49,7 +49,7 @@ function LobbyScreen() {
   useEffect(() => {
     return () => {
       clearResponseTimeout()
-      if (!isMatchedRef.current) {
+      if (!isMatchedRef.current && passcodeRef.current) {
         socket.emit('leave_room')
         clearCurrentRoomId()
       }
@@ -175,9 +175,15 @@ function LobbyScreen() {
       requestLobbySync('lobby_pageshow')
     }
 
+    function onActiveRoomFound() {
+      clearResponseTimeout()
+      isMatchedRef.current = true
+    }
+
     socket.on('room_created', onRoomCreated)
     socket.on('room_joined', onRoomJoined)
     socket.on('match_found', onMatchFound)
+    socket.on('active_room_found', onActiveRoomFound)
     socket.on('room_sync', onRoomSync)
     socket.on('rejoin_success', onRoomSync)
     socket.on('opponent_left', onOpponentLeft)
@@ -198,6 +204,7 @@ function LobbyScreen() {
       socket.off('room_created', onRoomCreated)
       socket.off('room_joined', onRoomJoined)
       socket.off('match_found', onMatchFound)
+      socket.off('active_room_found', onActiveRoomFound)
       socket.off('room_sync', onRoomSync)
       socket.off('rejoin_success', onRoomSync)
       socket.off('opponent_left', onOpponentLeft)

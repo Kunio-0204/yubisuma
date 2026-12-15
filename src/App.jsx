@@ -1,7 +1,13 @@
-import { useEffect, useState } from 'react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { useEffect, useState, useRef } from 'react'
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { socket } from './lib/socket'
-import { getPlayerId, getPlayerName, getCurrentRoomId } from './lib/player'
+import {
+  getPlayerId,
+  getCurrentRoomId,
+  setCurrentRoomId,
+  clearCurrentRoomId,
+  syncDebugModeFromSearch,
+} from './lib/player'
 import ErrorBoundary from './components/ErrorBoundary'
 import MainLayout from './components/layout/MainLayout'
 import HomeScreen from './pages/HomeScreen'
@@ -15,22 +21,37 @@ import { WifiOff } from 'lucide-react'
 import './App.css'
 
 function App() {
+  const location = useLocation()
+  const navigate = useNavigate()
   const [isDisconnected, setIsDisconnected] = useState(!socket.connected)
+  const pathnameRef = useRef(location.pathname)
 
   useEffect(() => {
+    pathnameRef.current = location.pathname
+  }, [location.pathname])
+
+  // ?debug=1 / ?debug=0 をタブ単位で sessionStorage へ同期
+  useEffect(() => {
+    syncDebugModeFromSearch(location.search)
+  }, [location.search])
+
+  // 対戦画面以外（ホーム・モード選択・ロビー等）にいるとき、進行中マッチがあれば自動で /play/online へ復帰
+  useEffect(() => {
+    const checkActiveRoomIfOutsidePlay = () => {
+      if (pathnameRef.current === '/play/online') return
+      if (!socket.connected) return
+      socket.emit('check_active_room', {
+        playerId: getPlayerId(),
+        roomId: getCurrentRoomId() || undefined,
+      })
+    }
+
     function onConnect() {
       console.log(`🟢 サーバーに接続しました (ID: ${socket.id})`)
       setIsDisconnected(false)
-
-      const savedRoomId = getCurrentRoomId()
-      if (savedRoomId) {
-        console.log('🔄 自動再接続検出: rejoin_room を試行します [', savedRoomId, ']')
-        socket.emit('rejoin_room', {
-          roomId: savedRoomId,
-          playerId: getPlayerId(),
-          playerName: getPlayerName(),
-        })
-      }
+      // 対戦画面では useOnlineGameLogic 側が request_room_sync で復帰するため、
+      // 対戦画面以外では切断タイマーを誤解除しない読み取り専用の check_active_room のみ送る
+      checkActiveRoomIfOutsidePlay()
     }
 
     function onDisconnect(reason) {
@@ -43,10 +64,36 @@ function App() {
       setIsDisconnected(true)
     }
 
+    function onActiveRoomFound(data) {
+      if (!data?.roomId) return
+      setCurrentRoomId(data.roomId)
+      if (pathnameRef.current !== '/play/online') {
+        console.log('🔄 進行中のオンライン対戦を検出しました。対戦画面へ自動復帰します:', data.roomId)
+        navigate('/play/online', {
+          replace: true,
+          state: {
+            roomId: data.roomId,
+            gameState: data.gameState || data.phase || 'deciding_turn',
+            players: data.players || [],
+            playerStates: data.playerStates || [],
+          },
+        })
+      }
+    }
+
+    function onActiveRoomNone() {
+      // ロビー待機中や対戦中以外で残っている古いルームIDを掃除
+      if (pathnameRef.current !== '/play/online' && pathnameRef.current !== '/online/lobby') {
+        clearCurrentRoomId()
+      }
+    }
+
     function ensureSocketConnected() {
       if (socket.disconnected) {
         console.log('🔄 フォアグラウンド復帰を検出: ソケット再接続を試行します')
         socket.connect()
+      } else {
+        checkActiveRoomIfOutsidePlay()
       }
     }
 
@@ -67,6 +114,8 @@ function App() {
     socket.on('connect', onConnect)
     socket.on('disconnect', onDisconnect)
     socket.on('connect_error', onConnectError)
+    socket.on('active_room_found', onActiveRoomFound)
+    socket.on('active_room_none', onActiveRoomNone)
     document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('pageshow', onPageShow)
     window.addEventListener('online', onWindowOnline)
@@ -75,11 +124,23 @@ function App() {
       socket.off('connect', onConnect)
       socket.off('disconnect', onDisconnect)
       socket.off('connect_error', onConnectError)
+      socket.off('active_room_found', onActiveRoomFound)
+      socket.off('active_room_none', onActiveRoomNone)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('pageshow', onPageShow)
       window.removeEventListener('online', onWindowOnline)
     }
-  }, [])
+  }, [navigate])
+
+  // ホーム・モード選択・ロビーなど対戦画面以外への遷移時にも進行中マッチを確認
+  useEffect(() => {
+    if (location.pathname === '/play/online') return
+    if (!socket.connected) return
+    socket.emit('check_active_room', {
+      playerId: getPlayerId(),
+      roomId: getCurrentRoomId() || undefined,
+    })
+  }, [location.pathname])
 
   return (
     <ErrorBoundary>

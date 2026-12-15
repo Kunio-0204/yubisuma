@@ -1580,3 +1580,72 @@ body {
 .debug-sync-btn:active {
   transform: scale(0.96);
 }
+
+/* 1対1（または生存相手全員切断時）全画面ロックオーバーレイ */
+.disconnect-lock-overlay {
+  z-index: 2000;
+  pointer-events: auto;
+  touch-action: none;
+  background: rgba(15, 23, 42, 0.88);
+}
+
+.disconnect-lock-modal {
+  border-color: #f5a623;
+  box-shadow: 0 10px 32px rgba(245, 166, 35, 0.28);
+}
+
+.disconnect-lock-modal h3 {
+  color: #fde68a;
+}
+
+.disconnect-countdown-box {
+  margin-top: 4px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(245, 166, 35, 0.14);
+  border: 1px solid rgba(245, 166, 35, 0.45);
+  color: #fef3c7;
+  font-size: 0.95rem;
+  font-weight: 600;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.disconnect-countdown-sec {
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: #fbbf24;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3〜4人対戦時の非ロック切断バナー */
+.multi-disconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 0.82rem;
+  font-weight: 700;
+  box-sizing: border-box;
+}
+
+/* プレイヤー枠内の切断カウントダウンバッジ */
+.badge-reconnecting {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.22);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}

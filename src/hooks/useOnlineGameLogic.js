@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { socket } from '../lib/socket'
 import { getPlayerId, getPlayerName, getCurrentRoomId, setCurrentRoomId, clearCurrentRoomId } from '../lib/player'
@@ -16,6 +16,61 @@ const isActionValidForHands = (action, hands) => {
   if (action === 'right') return Boolean(hands.right)
   if (action === 'both') return Boolean(hands.left && hands.right)
   return false
+}
+
+// サーバーの切断情報から、端末の時計ズレに影響されないローカル期限時刻リストを構築
+const buildLocalDisconnectedList = (data, fallbackPlayerStates = []) => {
+  const now = Date.now()
+  const serverNow = typeof data?.serverTime === 'number' ? data.serverTime : now
+
+  if (Array.isArray(data?.disconnectedPlayers)) {
+    return data.disconnectedPlayers.map((entry) => {
+      const remainingMs =
+        typeof entry.disconnectRemainingMs === 'number'
+          ? Math.max(0, entry.disconnectRemainingMs)
+          : typeof entry.disconnectDeadline === 'number'
+          ? Math.max(0, entry.disconnectDeadline - serverNow)
+          : 20000
+      return {
+        playerId: entry.playerId,
+        playerName: entry.playerName || findPlayerName(fallbackPlayerStates, entry.playerId),
+        localDeadline: now + remainingMs,
+      }
+    })
+  }
+
+  if (data?.playerId) {
+    const remainingMs =
+      typeof data.disconnectRemainingMs === 'number'
+        ? Math.max(0, data.disconnectRemainingMs)
+        : typeof data.disconnectDeadline === 'number'
+        ? Math.max(0, data.disconnectDeadline - serverNow)
+        : 20000
+    return [
+      {
+        playerId: data.playerId,
+        playerName: data.playerName || findPlayerName(fallbackPlayerStates, data.playerId),
+        localDeadline: now + remainingMs,
+      },
+    ]
+  }
+
+  // fallback: playerStates 内の disconnectRemainingMs / isOnline から復元
+  return (fallbackPlayerStates || [])
+    .filter((p) => p.status === 'active' && p.isOnline === false)
+    .map((p) => {
+      const remainingMs =
+        typeof p.disconnectRemainingMs === 'number'
+          ? Math.max(0, p.disconnectRemainingMs)
+          : typeof p.disconnectDeadline === 'number'
+          ? Math.max(0, p.disconnectDeadline - serverNow)
+          : 20000
+      return {
+        playerId: p.playerId,
+        playerName: p.playerName || 'プレイヤー',
+        localDeadline: now + remainingMs,
+      }
+    })
 }
 
 export const useOnlineGameLogic = () => {
@@ -60,9 +115,8 @@ export const useOnlineGameLogic = () => {
   const [socketConnected, setSocketConnected] = useState(socket.connected)
   const [lastSyncAt, setLastSyncAt] = useState(null)
   const [lastSyncReason, setLastSyncReason] = useState('')
-  const [isOpponentReconnecting, setIsOpponentReconnecting] = useState(false)
-  const [reconnectingMsg, setReconnectingMsg] = useState('')
-  const [opponentDisconnected, setOpponentDisconnected] = useState(false)
+  const [disconnectedPlayers, setDisconnectedPlayers] = useState([]) // [{ playerId, playerName, localDeadline }]
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const [opponentLeft, setOpponentLeft] = useState(false)
 
   // リマッチ
@@ -79,12 +133,14 @@ export const useOnlineGameLogic = () => {
   const timerRefs = useRef([])
   const preferenceFallbackTimerRef = useRef(null)
   const submitAckTimerRef = useRef(null)
+  const lastDeadlineSyncAtRef = useRef(0)
   const playerStatesRef = useRef(initialPlayerStates)
   const gameStateRef = useRef(initialGameState)
   const roomIdRef = useRef(initialRoomId)
   const turnNumberRef = useRef(0)
   const lastServerTimeRef = useRef(0)
   const playerSelectedActionRef = useRef(null)
+  const isDisconnectLockedRef = useRef(false)
 
   useEffect(() => {
     playerStatesRef.current = playerStates
@@ -151,6 +207,89 @@ export const useOnlineGameLogic = () => {
       reason,
     })
   }, [])
+
+  // 切断中相手の残り秒数・操作ロック判定を算出
+  const disconnectedOpponents = useMemo(() => {
+    if (gameState === 'game_over') return []
+    return disconnectedPlayers
+      .filter((entry) => entry.playerId !== myPlayerId)
+      .map((entry) => {
+        const remainingMs = Math.max(0, entry.localDeadline - nowTick)
+        return {
+          ...entry,
+          remainingMs,
+          remainingSec: Math.ceil(remainingMs / 1000),
+        }
+      })
+  }, [disconnectedPlayers, myPlayerId, nowTick, gameState])
+
+  const disconnectedRemainingMap = useMemo(() => {
+    const map = {}
+    disconnectedOpponents.forEach((entry) => {
+      map[entry.playerId] = entry.remainingSec
+    })
+    return map
+  }, [disconnectedOpponents])
+
+  // 自分以外のアクティブかつオンラインな相手人数
+  const onlineActiveOpponentsCount = useMemo(() => {
+    return playerStates.filter(
+      (p) =>
+        p.playerId !== myPlayerId &&
+        p.status === 'active' &&
+        p.isOnline !== false &&
+        disconnectedRemainingMap[p.playerId] === undefined
+    ).length
+  }, [playerStates, myPlayerId, disconnectedRemainingMap])
+
+  // 1対1対戦、または3〜4人戦で自分以外の生存者全員が切断中の場合は全画面操作ロック
+  const isDisconnectLocked =
+    gameState !== 'game_over' && disconnectedOpponents.length > 0 && onlineActiveOpponentsCount === 0
+
+  useEffect(() => {
+    isDisconnectLockedRef.current = isDisconnectLocked
+  }, [isDisconnectLocked])
+
+  // 切断カウントダウンタイマー（250ms更新で1秒刻みを正確に表示＋0秒到達1.5秒後に自動再同期）
+  useEffect(() => {
+    if (disconnectedPlayers.length === 0 || gameState === 'game_over') return
+
+    const intervalId = setInterval(() => {
+      const now = Date.now()
+      setNowTick(now)
+
+      const hasExpiredOverGrace = disconnectedPlayers.some(
+        (entry) => entry.playerId !== myPlayerId && now - entry.localDeadline >= 1500
+      )
+      if (hasExpiredOverGrace && now - lastDeadlineSyncAtRef.current >= 2000) {
+        lastDeadlineSyncAtRef.current = now
+        console.warn('⚠️ 切断カウントダウン0秒経過後に結果未反映のため自動再同期を実行します')
+        requestRoomSync('disconnect_deadline_reached')
+      }
+    }, 250)
+
+    return () => clearInterval(intervalId)
+  }, [disconnectedPlayers, gameState, myPlayerId, requestRoomSync])
+
+  // 軽量な定期同期ガード（5秒ごと：待機中または相手切断表示中の取りこぼし防止）
+  const shouldRunPeriodicGuard =
+    animPhase === 'none' &&
+    (disconnectedOpponents.length > 0 ||
+      (gameState === 'deciding_turn' && preferenceSubmitted) ||
+      (gameState === 'playing' && playerSubmittedAction) ||
+      (gameState === 'game_over' && rematchRequested && !opponentLeft))
+
+  useEffect(() => {
+    if (!shouldRunPeriodicGuard) return
+
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        requestRoomSync('periodic_guard')
+      }
+    }, 5000)
+
+    return () => clearInterval(intervalId)
+  }, [shouldRunPeriodicGuard, requestRoomSync])
 
   // 自分のPlayerStateを取得
   const myState = playerStates.find((p) => p.playerId === myPlayerId) || {
@@ -250,6 +389,7 @@ export const useOnlineGameLogic = () => {
       setLastSyncAt(new Date())
       setLastSyncReason(reason)
       setSocketConnected(socket.connected)
+      setNowTick(Date.now())
 
       if (data.roomId) {
         setRoomId(data.roomId)
@@ -269,15 +409,11 @@ export const useOnlineGameLogic = () => {
       if (data.currentTurnPlayerId !== undefined) setCurrentTurnPlayerId(data.currentTurnPlayerId || '')
       if (Array.isArray(data.rankings)) setRankings(data.rankings)
 
-      // 相手オフライン状態の正確な復元
-      const offlineOpponent = nextStates.find(
-        (p) => p.playerId !== myId && p.status === 'active' && p.isOnline === false
-      )
-      setIsOpponentReconnecting(Boolean(offlineOpponent))
-      if (offlineOpponent) {
-        setReconnectingMsg(`${offlineOpponent.playerName || '相手'} が再接続中です...（最大20秒待機）`)
+      // 切断中プレイヤーと残りカウントダウンをサーバー状態から正確に復元
+      if (nextPhase === 'game_over') {
+        setDisconnectedPlayers([])
       } else {
-        setReconnectingMsg('')
+        setDisconnectedPlayers(buildLocalDisconnectedList(data, nextStates))
       }
 
       // 相手の準備完了マップを正確に復元
@@ -315,7 +451,6 @@ export const useOnlineGameLogic = () => {
         setPlayerSelectedCall(null)
         setPlayerSubmittedAction(false)
         setIsWaiting(false)
-        setOpponentDisconnected(false)
 
         const hasSubmittedPref = Boolean(
           myCurrentState?.hasSubmittedPreference ||
@@ -335,7 +470,6 @@ export const useOnlineGameLogic = () => {
         setTurnActions({})
         setPreferenceResultMsg('')
         setTurnCutinMsg('')
-        setOpponentDisconnected(false)
         setOpponentLeft(false)
         setRematchRequested(false)
         setOpponentRematchRequested(false)
@@ -405,6 +539,7 @@ export const useOnlineGameLogic = () => {
         setPreferenceResultMsg('')
         setPlayerSubmittedAction(false)
         setIsWaiting(false)
+        setDisconnectedPlayers([])
 
         const rematchIds = Array.isArray(data.rematchRequestedPlayerIds) ? data.rematchRequestedPlayerIds : []
         setRematchRequested(rematchIds.includes(myId))
@@ -460,18 +595,47 @@ export const useOnlineGameLogic = () => {
       navigate('/home', { replace: true })
     }
 
-    function onOpponentReconnecting({ message: msg }) {
-      setIsOpponentReconnecting(true)
-      setReconnectingMsg(msg || '相手が再接続中です...（最大20秒待機）')
+    // 相手の一時切断（サーバー連動カウントダウン開始）
+    function onOpponentOffline(data) {
+      if (!data) return
+      if (typeof data.serverTime === 'number' && data.serverTime < lastServerTimeRef.current) {
+        return
+      }
+      if (typeof data.serverTime === 'number') {
+        lastServerTimeRef.current = data.serverTime
+      }
+      setNowTick(Date.now())
+      if (Array.isArray(data.playerStates)) {
+        setPlayerStates(data.playerStates)
+        playerStatesRef.current = data.playerStates
+      }
+      const nextDisconnected = buildLocalDisconnectedList(data, data.playerStates || playerStatesRef.current)
+      setDisconnectedPlayers(nextDisconnected)
     }
 
-    function onOpponentReconnected({ playerStates: pStates, readyPlayerIds }) {
-      setIsOpponentReconnecting(false)
-      setReconnectingMsg('')
-      if (pStates) setPlayerStates(pStates)
-      if (Array.isArray(readyPlayerIds)) {
+    function onOpponentReconnected(data) {
+      if (!data) return
+      if (typeof data.serverTime === 'number' && data.serverTime < lastServerTimeRef.current) {
+        return
+      }
+      if (typeof data.serverTime === 'number') {
+        lastServerTimeRef.current = data.serverTime
+      }
+      setNowTick(Date.now())
+      if (Array.isArray(data.playerStates)) {
+        setPlayerStates(data.playerStates)
+        playerStatesRef.current = data.playerStates
+      }
+      if (Array.isArray(data.disconnectedPlayers)) {
+        setDisconnectedPlayers(buildLocalDisconnectedList(data, data.playerStates || playerStatesRef.current))
+      } else if (data.playerId) {
+        setDisconnectedPlayers((prev) => prev.filter((entry) => entry.playerId !== data.playerId))
+      } else {
+        setDisconnectedPlayers([])
+      }
+      if (Array.isArray(data.readyPlayerIds)) {
         const nextReadyMap = {}
-        readyPlayerIds.forEach((pId) => {
+        data.readyPlayerIds.forEach((pId) => {
           if (pId !== myId) nextReadyMap[pId] = true
         })
         setOpponentReadyMap(nextReadyMap)
@@ -522,6 +686,11 @@ export const useOnlineGameLogic = () => {
       if (typeof data.turnNumber === 'number') turnNumberRef.current = data.turnNumber
       const nextStates = data.players || playerStatesRef.current
       if (data.players) setPlayerStates(data.players)
+      if (Array.isArray(data.disconnectedPlayers)) {
+        setDisconnectedPlayers(buildLocalDisconnectedList(data, nextStates))
+      } else {
+        setDisconnectedPlayers([])
+      }
 
       setPlayerSelectedAction(null)
       setPlayerSelectedCall(null)
@@ -529,14 +698,12 @@ export const useOnlineGameLogic = () => {
       setOpponentReadyMap({})
       setTurnActions({})
       setOpponentLeft(false)
-      setIsOpponentReconnecting(false)
       setRematchRequested(false)
       setOpponentRematchRequested(false)
       setCurrentCall(0)
       setRankings([])
       setIsWaiting(false)
       setAnimPhase('none')
-      setOpponentDisconnected(false)
       setPreferenceResultMsg('')
       setLastSyncAt(new Date())
       setLastSyncReason('game_start')
@@ -634,6 +801,7 @@ export const useOnlineGameLogic = () => {
           if (data.isGameOver) {
             const tOver = setTimeout(() => {
               setAnimPhase('none')
+              setDisconnectedPlayers([])
               setGameState('game_over')
               gameStateRef.current = 'game_over'
             }, 2500)
@@ -674,8 +842,18 @@ export const useOnlineGameLogic = () => {
       clearPreferenceFallbackTimer()
       clearSubmitAckTimer()
       setAnimPhase('none')
+      setTurnCutinMsg('')
+      setPreferenceResultMsg('')
+      setDisconnectedPlayers([])
+      setIsWaiting(false)
+      if (Array.isArray(data.playerStates)) {
+        setPlayerStates(data.playerStates)
+        playerStatesRef.current = data.playerStates
+      }
       if (data.rankings) setRankings(data.rankings)
       updateScores(data.scores)
+      setLastSyncAt(new Date())
+      setLastSyncReason('game_over_result')
       setGameState('game_over')
       gameStateRef.current = 'game_over'
       setMessage('ゲーム終了！')
@@ -683,24 +861,17 @@ export const useOnlineGameLogic = () => {
     }
 
     function onPlayerDropped(data) {
-      if (data.playerStates) setPlayerStates(data.playerStates)
+      if (Array.isArray(data.playerStates)) {
+        setPlayerStates(data.playerStates)
+        playerStatesRef.current = data.playerStates
+      }
+      if (Array.isArray(data.disconnectedPlayers)) {
+        setDisconnectedPlayers(buildLocalDisconnectedList(data, data.playerStates || playerStatesRef.current))
+      } else if (data.playerId) {
+        setDisconnectedPlayers((prev) => prev.filter((entry) => entry.playerId !== data.playerId))
+      }
       if (data.currentTurnPlayerId) setCurrentTurnPlayerId(data.currentTurnPlayerId)
       setMessage(data.message || 'プレイヤーが脱落しました。')
-    }
-
-    function onOpponentDisconnected({ message: msg }) {
-      clearAllTimers()
-      clearPreferenceFallbackTimer()
-      clearSubmitAckTimer()
-      clearCurrentRoomId()
-      setOpponentDisconnected(true)
-      setMessage(msg || '対戦相手の通信が切断されました。')
-      setSubMessage('3秒後にホーム画面に戻ります。')
-
-      const tDisc = setTimeout(() => {
-        navigate('/home')
-      }, 3000)
-      addTimer(tDisc)
     }
 
     socket.on('connect', onConnect)
@@ -710,7 +881,8 @@ export const useOnlineGameLogic = () => {
     socket.on('rejoin_success', onRejoinSuccess)
     socket.on('rejoin_failed', onRoomNotFound)
     socket.on('room_sync_not_found', onRoomNotFound)
-    socket.on('opponent_reconnecting', onOpponentReconnecting)
+    socket.on('opponent_disconnected', onOpponentOffline)
+    socket.on('opponent_reconnecting', onOpponentOffline)
     socket.on('opponent_reconnected', onOpponentReconnected)
     socket.on('turn_preference_result', onTurnPreferenceResult)
     socket.on('game_start', onGameStart)
@@ -721,7 +893,6 @@ export const useOnlineGameLogic = () => {
     socket.on('turn_result', onTurnResult)
     socket.on('game_over_result', onGameOverResult)
     socket.on('player_dropped', onPlayerDropped)
-    socket.on('opponent_disconnected', onOpponentDisconnected)
 
     return () => {
       clearAllTimers()
@@ -734,7 +905,8 @@ export const useOnlineGameLogic = () => {
       socket.off('rejoin_success', onRejoinSuccess)
       socket.off('rejoin_failed', onRoomNotFound)
       socket.off('room_sync_not_found', onRoomNotFound)
-      socket.off('opponent_reconnecting', onOpponentReconnecting)
+      socket.off('opponent_disconnected', onOpponentOffline)
+      socket.off('opponent_reconnecting', onOpponentOffline)
       socket.off('opponent_reconnected', onOpponentReconnected)
       socket.off('turn_preference_result', onTurnPreferenceResult)
       socket.off('game_start', onGameStart)
@@ -745,7 +917,6 @@ export const useOnlineGameLogic = () => {
       socket.off('turn_result', onTurnResult)
       socket.off('game_over_result', onGameOverResult)
       socket.off('player_dropped', onPlayerDropped)
-      socket.off('opponent_disconnected', onOpponentDisconnected)
     }
   }, [
     navigate,
@@ -767,6 +938,7 @@ export const useOnlineGameLogic = () => {
   }
 
   const handleSelectPreference = (pref) => {
+    if (isDisconnectLockedRef.current) return
     if (preferenceSubmitted || gameStateRef.current !== 'deciding_turn') return
     if (!socket.connected) {
       socket.connect()
@@ -784,11 +956,13 @@ export const useOnlineGameLogic = () => {
   }
 
   const handleSelectAction = (action) => {
+    if (isDisconnectLockedRef.current) return
     if (isWaiting || playerSubmittedAction || gameStateRef.current !== 'playing') return
     setPlayerSelectedAction(action)
   }
 
   const handlePlayerSubmit = () => {
+    if (isDisconnectLockedRef.current) return
     if (playerSubmittedAction || isWaiting || gameStateRef.current !== 'playing') return
     if (playerSelectedAction === null) return
     if (currentTurnPlayerId === myPlayerId && playerSelectedCall === null) return
@@ -853,8 +1027,9 @@ export const useOnlineGameLogic = () => {
       playerSubmittedAction,
       opponentReadyMap,
       turnActions,
-      isOpponentReconnecting,
-      reconnectingMsg,
+      disconnectedOpponents,
+      disconnectedRemainingMap,
+      isDisconnectLocked,
       opponentLeft,
       rematchRequested,
       opponentRematchRequested,
@@ -866,7 +1041,6 @@ export const useOnlineGameLogic = () => {
       animPhase,
       totalActiveFingers,
       myState,
-      opponentDisconnected,
     },
     actions: {
       handleStartGame,

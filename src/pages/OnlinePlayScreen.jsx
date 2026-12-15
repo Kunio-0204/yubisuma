@@ -1,8 +1,9 @@
 import { useLocation } from 'react-router-dom'
 import { useOnlineGameLogic } from '../hooks/useOnlineGameLogic'
+import { isDebugModeEnabled } from '../lib/player'
 import PlayingScreen from '../components/game/PlayingScreen'
 import ResultScreen from '../components/game/ResultScreen'
-import { AlertTriangle, Users, CheckCircle2, RefreshCw, Trophy } from 'lucide-react'
+import { WifiOff, Users, CheckCircle2, RefreshCw, Trophy } from 'lucide-react'
 
 function formatSyncTime(date) {
   if (!date) return '--:--:--'
@@ -12,33 +13,61 @@ function formatSyncTime(date) {
 function OnlinePlayScreen() {
   const location = useLocation()
   const { state, actions } = useOnlineGameLogic()
-  const { playerStates, turnCutinMsg } = state
+  const { playerStates, turnCutinMsg, disconnectedOpponents = [], isDisconnectLocked } = state
 
-  const isDebugMode = new URLSearchParams(location.search).get('debug') === '1'
+  const isDebugMode = isDebugModeEnabled(location.search)
   const numPlayers = playerStates.length > 0 ? playerStates.length : 2
+
+  // 全画面ロック時に表示する最長（不戦勝までの）残り秒数
+  const lockRemainingSec =
+    disconnectedOpponents.length > 0
+      ? Math.max(...disconnectedOpponents.map((d) => d.remainingSec))
+      : 0
 
   return (
     <div className="game-container">
-      {/* 相手切断時のアラートオーバーレイ */}
-      {state.opponentDisconnected && (
-        <div className="disconnect-overlay fade-in">
-          <div className="disconnect-modal">
-            <AlertTriangle size={48} color="#ef4444" />
-            <h3><span>通信が切断されました</span></h3>
-            <p><span>{state.message}</span></p>
-            <p className="sub-text"><span>{state.subMessage}</span></p>
+      {/* 1対1（または他の生存相手全員が切断中）の全画面切断オーバーレイ＆操作ロック */}
+      {isDisconnectLocked && (
+        <div
+          className="disconnect-overlay disconnect-lock-overlay fade-in"
+          role="alertdialog"
+          aria-modal="true"
+          aria-live="assertive"
+        >
+          <div className="disconnect-modal disconnect-lock-modal">
+            <WifiOff size={44} className="pulse-icon" color="#f5a623" />
+            <h3>
+              <span>
+                {disconnectedOpponents.length > 1
+                  ? '他のプレイヤーの接続が切れています'
+                  : '相手の接続が切れています'}
+              </span>
+            </h3>
+            <p className="sub-text">
+              <span>再接続を待っています...</span>
+            </p>
+            <div className="disconnect-countdown-box">
+              {lockRemainingSec > 0 ? (
+                <span>
+                  あと <b className="disconnect-countdown-sec">{lockRemainingSec}</b> 秒で不戦勝になります
+                </span>
+              ) : (
+                <span>結果を集計しています...</span>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* 相手再接続中のオーバーレイ */}
-      {state.isOpponentReconnecting && !state.opponentDisconnected && (
-        <div className="disconnect-overlay fade-in">
-          <div className="disconnect-modal" style={{ borderColor: '#f5a623' }}>
-            <RefreshCw size={40} className="pulse-icon" color="#f5a623" />
-            <h3><span>相手が再接続中です...</span></h3>
-            <p className="sub-text"><span>{state.reconnectingMsg || '最大20秒間待機しています'}</span></p>
-          </div>
+      {/* 3〜4人対戦で他のオンライン生存者が残っている場合の非ロック切断バナー */}
+      {!isDisconnectLocked && disconnectedOpponents.length > 0 && state.gameState !== 'game_over' && (
+        <div className="multi-disconnect-banner fade-in" role="status" aria-live="polite">
+          <WifiOff size={15} />
+          <span>
+            {disconnectedOpponents
+              .map((d) => `${d.playerName || '相手'}の接続が切れています（あと ${d.remainingSec} 秒）`)
+              .join(' / ')}
+          </span>
         </div>
       )}
 
@@ -72,6 +101,7 @@ function OnlinePlayScreen() {
                     <button
                       key={prefNum}
                       className={`btn btn-preference btn-pref-${prefNum}`}
+                      disabled={isDisconnectLocked}
                       onClick={() => actions.handleSelectPreference(prefNum)}
                     >
                       <Trophy size={20} />
@@ -104,7 +134,7 @@ function OnlinePlayScreen() {
         <ResultScreen state={state} onRestart={actions.handleStartGame} />
       )}
 
-      {/* スマホ実機向けデバッグオーバーレイ (?debug=1 時のみ表示) */}
+      {/* スマホ実機向けデバッグオーバーレイ (?debug=1 時のみ表示、切断オーバーレイより最前面) */}
       {isDebugMode && (
         <div className="debug-sync-panel" role="status" aria-live="polite">
           <div className="debug-sync-row">

@@ -10,6 +10,7 @@ function BattleArena({ state }) {
     opponentReadyMap = {},
     rankings = [],
     turnActions = {},
+    disconnectedRemainingMap = {},
   } = state
 
   // 自分以外のプレイヤーを取得
@@ -33,6 +34,10 @@ function BattleArena({ state }) {
     const pState = playerStates.find((p) => p.playerId === pId)
     if (pState?.status === 'dropped') {
       return <span className="badge-dropped">切断 (脱落)</span>
+    }
+    const disconnectSec = disconnectedRemainingMap[pId]
+    if (disconnectSec !== undefined && pState?.status === 'active') {
+      return <span className="badge-reconnecting">切断中 (あと {disconnectSec} 秒)</span>
     }
     if (currentTurnPlayerId === pId) {
       return <span className="badge-parent">★ 親</span>
