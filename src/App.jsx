@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { socket } from './lib/socket'
+import { ensureAuthenticatedSession } from './lib/api'
 import {
   getPlayerId,
   getCurrentRoomId,
@@ -11,6 +12,7 @@ import {
 import ErrorBoundary from './components/ErrorBoundary'
 import MainLayout from './components/layout/MainLayout'
 import HomeScreen from './pages/HomeScreen'
+import RankingScreen from './pages/RankingScreen'
 import OnlineModeScreen from './pages/OnlineModeScreen'
 import LobbyScreen from './pages/LobbyScreen'
 import GamePlayScreen from './pages/GamePlayScreen'
@@ -34,6 +36,30 @@ function App() {
   useEffect(() => {
     syncDebugModeFromSearch(location.search)
   }, [location.search])
+
+  // アプリ起動時にゲスト自動登録または既存セッション検証を実行し、DB userId と playerId を統一
+  useEffect(() => {
+    let cancelled = false
+    ensureAuthenticatedSession()
+      .then(() => {
+        if (cancelled) return
+        if (pathnameRef.current !== '/play/online' && socket.connected) {
+          socket.emit('check_active_room', {
+            playerId: getPlayerId(),
+            roomId: getCurrentRoomId() || undefined,
+          })
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('⚠️ 起動時の認証セッション初期化に失敗しました:', err?.message || err)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   // 対戦画面以外（ホーム・モード選択・ロビー等）にいるとき、進行中マッチがあれば自動で /play/online へ復帰
   useEffect(() => {
@@ -155,6 +181,7 @@ function App() {
         <Route element={<MainLayout />}>
           <Route path="/" element={<Navigate to="/home" replace />} />
           <Route path="/home" element={<HomeScreen />} />
+          <Route path="/ranking" element={<RankingScreen />} />
           <Route path="/online/mode" element={<OnlineModeScreen />} />
           <Route path="/online/lobby" element={<LobbyScreen />} />
           <Route path="/play/cpu" element={<GamePlayScreen />} />

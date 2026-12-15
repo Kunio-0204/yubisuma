@@ -14,7 +14,7 @@ function MainLayout() {
   const location = useLocation()
   const path = location.pathname
 
-  const showBottomNav = path === '/home' || path === '/mypage'
+  const showBottomNav = path === '/home' || path === '/ranking' || path === '/mypage'
   const showBackButton = path !== '/play/online' && path !== '/play/cpu'
   const headerTitle = ROUTE_TITLES[path] || ''
 

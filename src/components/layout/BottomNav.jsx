@@ -1,8 +1,9 @@
 import { NavLink } from 'react-router-dom'
-import { Home, User } from 'lucide-react'
+import { Home, Trophy, User } from 'lucide-react'
 
 const NAV_ITEMS = [
   { path: '/home', label: 'ホーム', icon: Home },
+  { path: '/ranking', label: 'ランキング', icon: Trophy },
   { path: '/mypage', label: 'マイページ', icon: User },
 ]
 

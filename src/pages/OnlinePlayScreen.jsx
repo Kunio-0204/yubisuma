@@ -1,9 +1,10 @@
+import { useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useOnlineGameLogic } from '../hooks/useOnlineGameLogic'
 import { isDebugModeEnabled } from '../lib/player'
 import PlayingScreen from '../components/game/PlayingScreen'
 import ResultScreen from '../components/game/ResultScreen'
-import { WifiOff, Users, CheckCircle2, RefreshCw, Trophy } from 'lucide-react'
+import { WifiOff, Users, CheckCircle2, RefreshCw, Trophy, Flag } from 'lucide-react'
 
 function formatSyncTime(date) {
   if (!date) return '--:--:--'
@@ -14,15 +15,24 @@ function OnlinePlayScreen() {
   const location = useLocation()
   const { state, actions } = useOnlineGameLogic()
   const { playerStates, turnCutinMsg, disconnectedOpponents = [], isDisconnectLocked } = state
+  const [showSurrenderModal, setShowSurrenderModal] = useState(false)
 
   const isDebugMode = isDebugModeEnabled(location.search)
   const numPlayers = playerStates.length > 0 ? playerStates.length : 2
+  const canSurrender =
+    (state.gameState === 'deciding_turn' || state.gameState === 'playing') &&
+    state.myState?.status === 'active'
 
   // 全画面ロック時に表示する最長（不戦勝までの）残り秒数
   const lockRemainingSec =
     disconnectedOpponents.length > 0
       ? Math.max(...disconnectedOpponents.map((d) => d.remainingSec))
       : 0
+
+  const handleConfirmSurrender = () => {
+    setShowSurrenderModal(false)
+    actions.handleSurrender()
+  }
 
   return (
     <div className="game-container">
@@ -56,6 +66,56 @@ function OnlinePlayScreen() {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 降参確認モーダル */}
+      {showSurrenderModal && canSurrender && (
+        <div
+          className="disconnect-overlay surrender-confirm-overlay fade-in"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="disconnect-modal surrender-confirm-modal">
+            <Flag size={36} color="#ef4444" />
+            <h3><span>降参の確認</span></h3>
+            <p><span>降参して試合を終了しますか？</span></p>
+            {numPlayers > 2 && (
+              <p className="sub-text"><span>降参すると敗北扱いとなり、試合から退出します。</span></p>
+            )}
+            <div className="surrender-modal-actions">
+              <button
+                type="button"
+                className="btn btn-surrender-cancel"
+                onClick={() => setShowSurrenderModal(false)}
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                className="btn btn-surrender-confirm"
+                disabled={state.surrenderInProgress}
+                onClick={handleConfirmSurrender}
+              >
+                {state.surrenderInProgress ? '送信中...' : '降参する'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 対戦中の控えめな上部ユーティリティバー（降参ボタン） */}
+      {canSurrender && (
+        <div className="match-top-bar">
+          <button
+            type="button"
+            className="btn-surrender"
+            disabled={isDisconnectLocked || state.surrenderInProgress}
+            onClick={() => setShowSurrenderModal(true)}
+          >
+            <Flag size={13} />
+            <span>降参</span>
+          </button>
         </div>
       )}
 

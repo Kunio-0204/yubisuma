@@ -118,6 +118,7 @@ export const useOnlineGameLogic = () => {
   const [disconnectedPlayers, setDisconnectedPlayers] = useState([]) // [{ playerId, playerName, localDeadline }]
   const [nowTick, setNowTick] = useState(() => Date.now())
   const [opponentLeft, setOpponentLeft] = useState(false)
+  const [surrenderInProgress, setSurrenderInProgress] = useState(false)
 
   // リマッチ
   const [rematchRequested, setRematchRequested] = useState(false)
@@ -540,6 +541,7 @@ export const useOnlineGameLogic = () => {
         setPlayerSubmittedAction(false)
         setIsWaiting(false)
         setDisconnectedPlayers([])
+        setSurrenderInProgress(false)
 
         const rematchIds = Array.isArray(data.rematchRequestedPlayerIds) ? data.rematchRequestedPlayerIds : []
         setRematchRequested(rematchIds.includes(myId))
@@ -846,6 +848,7 @@ export const useOnlineGameLogic = () => {
       setPreferenceResultMsg('')
       setDisconnectedPlayers([])
       setIsWaiting(false)
+      setSurrenderInProgress(false)
       if (Array.isArray(data.playerStates)) {
         setPlayerStates(data.playerStates)
         playerStatesRef.current = data.playerStates
@@ -874,6 +877,15 @@ export const useOnlineGameLogic = () => {
       setMessage(data.message || 'プレイヤーが脱落しました。')
     }
 
+    function onSurrenderConfirmed() {
+      clearAllTimers()
+      clearPreferenceFallbackTimer()
+      clearSubmitAckTimer()
+      setSurrenderInProgress(false)
+      clearCurrentRoomId()
+      navigate('/home', { replace: true })
+    }
+
     socket.on('connect', onConnect)
     socket.on('disconnect', onDisconnect)
     socket.on('match_found', onMatchFound)
@@ -893,6 +905,7 @@ export const useOnlineGameLogic = () => {
     socket.on('turn_result', onTurnResult)
     socket.on('game_over_result', onGameOverResult)
     socket.on('player_dropped', onPlayerDropped)
+    socket.on('surrender_confirmed', onSurrenderConfirmed)
 
     return () => {
       clearAllTimers()
@@ -917,6 +930,7 @@ export const useOnlineGameLogic = () => {
       socket.off('turn_result', onTurnResult)
       socket.off('game_over_result', onGameOverResult)
       socket.off('player_dropped', onPlayerDropped)
+      socket.off('surrender_confirmed', onSurrenderConfirmed)
     }
   }, [
     navigate,
@@ -1003,6 +1017,22 @@ export const useOnlineGameLogic = () => {
     requestRoomSync('manual_debug')
   }
 
+  const handleSurrender = () => {
+    if (surrenderInProgress) return
+    if (gameStateRef.current !== 'deciding_turn' && gameStateRef.current !== 'playing') return
+    if (!socket.connected) {
+      socket.connect()
+      setSubMessage('サーバーへ再接続中です。接続後に再度お試しください。')
+      return
+    }
+    setSurrenderInProgress(true)
+    socket.emit('surrender_match', {
+      roomId: roomIdRef.current,
+      playerId: myPlayerId,
+    })
+    scheduleSubmitAckCheck('surrender')
+  }
+
   return {
     state: {
       roomId,
@@ -1031,6 +1061,7 @@ export const useOnlineGameLogic = () => {
       disconnectedRemainingMap,
       isDisconnectLocked,
       opponentLeft,
+      surrenderInProgress,
       rematchRequested,
       opponentRematchRequested,
       currentCall,
@@ -1050,6 +1081,7 @@ export const useOnlineGameLogic = () => {
       handlePlayerSubmit,
       handleRequestRematch,
       handleManualSync,
+      handleSurrender,
     },
   }
 }

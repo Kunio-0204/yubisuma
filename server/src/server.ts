@@ -1,8 +1,18 @@
+import 'dotenv/config'
 import express, { Request, Response } from 'express'
 import http from 'http'
 import { Server, Socket } from 'socket.io'
 import cors from 'cors'
 import helmet from 'helmet'
+import authRouter from './routes/auth.js'
+import profileRouter from './routes/profile.js'
+import rankingsRouter from './routes/rankings.js'
+import { DEFAULT_AVATAR, DEFAULT_THEME_COLOR, DEFAULT_TITLE } from './lib/constants.js'
+import {
+  fetchPlayerProfilePreview,
+  saveMatchResultToDb,
+  type MatchParticipantResult,
+} from './lib/matchPersistence.js'
 
 const app = express()
 const PORT = process.env.PORT || 3001
@@ -35,13 +45,19 @@ app.use(
         callback(null, false)
       }
     },
-    methods: ['GET', 'POST', 'PUT', 'DELETE'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
     credentials: true,
   })
 )
 
 // Bodyパーサー設定
 app.use(express.json())
+
+// REST API ルーター登録
+app.use('/api/auth', authRouter)
+app.use('/api/profile', profileRouter)
+app.use('/api/rankings', rankingsRouter)
 
 // ヘルスチェック用APIエンドポイント
 app.get(['/', '/health', '/api/health'], (_req: Request, res: Response) => {
@@ -88,6 +104,11 @@ interface PlayerState {
   preference: number | null // 1〜Nの希望順位
   status: PlayerStatus
   isOnline: boolean
+  callsMade: number
+  callsHit: number
+  avatar: string
+  themeColor: string
+  title: string
 }
 
 interface SyncedPlayerState extends PlayerState {
@@ -108,13 +129,16 @@ interface RankEntry {
   playerId: string
   playerName: string
   rank: number
-  reason: 'finished' | 'dropped'
+  reason: 'finished' | 'dropped' | 'surrendered'
 }
 
 interface QueueEntry {
   socketId: string
   playerId: string
   playerName: string
+  avatar?: string
+  themeColor?: string
+  title?: string
 }
 
 interface Room {
@@ -134,6 +158,7 @@ interface Room {
   rematchRequests: Set<string> // Set of playerId
   scores: Map<string, number> // Key: playerId
   rankings: RankEntry[]
+  matchSaved: boolean
   disconnectTimers: Map<string, NodeJS.Timeout> // Key: playerId
   disconnectDeadlines: Map<string, number> // Key: playerId -> epoch ms
   preferenceStartTimer?: NodeJS.Timeout
@@ -189,6 +214,68 @@ function sanitizePlayerName(name?: string): string {
     if (trimmed) return trimmed
   }
   return 'プレイヤー'
+}
+
+// DBからプレイヤーの装飾プロフィールを非同期補完（取得失敗でも対戦に影響なし）
+async function hydratePlayerProfileInRoom(roomId: string, playerId: string) {
+  const preview = await fetchPlayerProfilePreview(playerId)
+  const room = rooms.get(roomId)
+  const ps = room?.playerStates.get(playerId)
+  if (!room || !ps) return
+  ps.avatar = preview.avatar
+  ps.themeColor = preview.themeColor
+  ps.title = preview.title
+}
+
+async function hydrateQueueEntryProfile(entry: QueueEntry) {
+  const preview = await fetchPlayerProfilePreview(entry.playerId)
+  entry.avatar = preview.avatar
+  entry.themeColor = preview.themeColor
+  entry.title = preview.title
+}
+
+// 試合決着時のDB保存トリガー（二重保存防止ガード＋スナップショット確保）
+function triggerMatchSave(room: Room) {
+  if (room.matchSaved) return
+  room.matchSaved = true
+
+  const participants: MatchParticipantResult[] = []
+  const seenIds = new Set<string>()
+
+  for (const entry of room.rankings) {
+    if (seenIds.has(entry.playerId)) continue
+    seenIds.add(entry.playerId)
+    const ps = room.playerStates.get(entry.playerId)
+    participants.push({
+      playerId: entry.playerId,
+      playerName: entry.playerName || ps?.playerName || 'プレイヤー',
+      rank: entry.rank,
+      reason: entry.reason,
+      callsMade: ps?.callsMade ?? 0,
+      callsHit: ps?.callsHit ?? 0,
+    })
+  }
+
+  // 万が一 rankings に含まれていない参加者がいれば末尾に補完
+  room.playerStates.forEach((ps, pId) => {
+    if (seenIds.has(pId)) return
+    seenIds.add(pId)
+    participants.push({
+      playerId: pId,
+      playerName: ps.playerName,
+      rank: participants.length + 1,
+      reason: ps.status === 'dropped' ? 'dropped' : 'finished',
+      callsMade: ps.callsMade,
+      callsHit: ps.callsHit,
+    })
+  })
+
+  void saveMatchResultToDb({
+    roomId: room.id,
+    mode: room.mode,
+    playerCount: Math.max(room.players.length, participants.length),
+    participants,
+  })
 }
 
 // 切断猶予中のアクティブプレイヤー一覧を構築
@@ -520,6 +607,11 @@ function createRandomRoom(entries: QueueEntry[], mode: GameMode, maxPlayers: num
       preference: null,
       status: 'active',
       isOnline: true,
+      callsMade: 0,
+      callsHit: 0,
+      avatar: entry.avatar || DEFAULT_AVATAR,
+      themeColor: entry.themeColor || DEFAULT_THEME_COLOR,
+      title: entry.title || DEFAULT_TITLE,
     })
     scores.set(playerId, 0)
   })
@@ -541,16 +633,21 @@ function createRandomRoom(entries: QueueEntry[], mode: GameMode, maxPlayers: num
     rematchRequests: new Set(),
     scores,
     rankings: [],
+    matchSaved: false,
     disconnectTimers: new Map(),
     disconnectDeadlines: new Map(),
   }
 
   rooms.set(roomId, room)
 
-  entries.forEach((entry) => {
+  entries.forEach((entry, index) => {
     const socket = io.sockets.sockets.get(entry.socketId)
     if (socket) {
       socket.join(roomId)
+    }
+    const pId = players[index]
+    if (pId && !entry.avatar) {
+      void hydratePlayerProfileInRoom(roomId, pId)
     }
   })
 
@@ -763,14 +860,18 @@ function checkAndResolveTurn(room: Room): boolean {
   const isMatch = attackerState.selectedCall === calculatedTotal
   let newlyFinishedPlayerId: string | null = null
 
+  // 親としてコールした回数・的中回数を記録
+  attackerState.callsMade += 1
   if (isMatch) {
+    attackerState.callsHit += 1
     if (attackerState.hands.left) attackerState.hands.left = false
     else if (attackerState.hands.right) attackerState.hands.right = false
 
     if (getHandCount(attackerState.hands) === 0) {
       attackerState.status = 'finished'
       newlyFinishedPlayerId = attackerId
-      const rank = room.rankings.length + 1
+      const finishedCount = room.rankings.filter((r) => r.reason === 'finished').length
+      const rank = finishedCount + 1
       room.rankings.push({
         playerId: attackerId,
         playerName: attackerState.playerName,
@@ -793,13 +894,24 @@ function checkAndResolveTurn(room: Room): boolean {
       const lastPlayerId = remainingActive[0]
       const lastState = room.playerStates.get(lastPlayerId)!
       lastState.status = 'finished'
-      room.rankings.push({
-        playerId: lastPlayerId,
-        playerName: lastState.playerName,
-        rank: room.rankings.length + 1,
-        reason: 'finished',
-      })
+      if (!room.rankings.some((r) => r.playerId === lastPlayerId)) {
+        room.rankings.push({
+          playerId: lastPlayerId,
+          playerName: lastState.playerName,
+          rank: room.rankings.length + 1,
+          reason: 'finished',
+        })
+      }
     }
+
+    // finished を上位、途中脱落/降参を下位として順位を正規化
+    const finishedEntries = room.rankings.filter((r) => r.reason === 'finished')
+    const eliminatedEntries = room.rankings.filter((r) => r.reason !== 'finished')
+    room.rankings = [...finishedEntries, ...eliminatedEntries].map((r, idx) => ({
+      ...r,
+      rank: idx + 1,
+    }))
+
     const firstRanker = room.rankings.find((r) => r.rank === 1)
     if (firstRanker) {
       const currentScore = room.scores.get(firstRanker.playerId) || 0
@@ -808,6 +920,7 @@ function checkAndResolveTurn(room: Room): boolean {
     room.turnNumber += 1
     clearRoomTimers(room)
     transitionRoomPhase(room, 'game_over', 'match_finished')
+    triggerMatchSave(room)
   } else {
     room.turnNumber += 1
     room.lastActivityAt = Date.now()
@@ -847,32 +960,47 @@ function checkAndResolveTurn(room: Room): boolean {
   return true
 }
 
-// タイムアウトによる確実な脱落処理（2人戦の不戦勝・3〜4人戦の次フェーズ進行）
-function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) {
+// タイムアウト脱落・降参の共通処理（2人戦の不戦勝/降参決着・3〜4人戦の安全な試合続行）
+function eliminatePlayerFromMatch(
+  roomId: string,
+  eliminatedPlayerId: string,
+  reason: 'dropped' | 'surrendered',
+  surrenderingSocket?: Socket
+) {
   const currentRoom = rooms.get(roomId)
   if (!currentRoom) return
 
-  currentRoom.disconnectTimers.delete(droppedPlayerId)
-  currentRoom.disconnectDeadlines.delete(droppedPlayerId)
+  const timer = currentRoom.disconnectTimers.get(eliminatedPlayerId)
+  if (timer) {
+    clearTimeout(timer)
+    currentRoom.disconnectTimers.delete(eliminatedPlayerId)
+  }
+  currentRoom.disconnectDeadlines.delete(eliminatedPlayerId)
 
   if (currentRoom.gameState === 'waiting' || currentRoom.gameState === 'game_over') return
 
-  const latestState = currentRoom.playerStates.get(droppedPlayerId)
-  if (!latestState || latestState.isOnline || latestState.status !== 'active') return
+  const latestState = currentRoom.playerStates.get(eliminatedPlayerId)
+  if (!latestState || latestState.status !== 'active') return
+  if (reason === 'dropped' && latestState.isOnline) return
 
   const pName = latestState.playerName
-  console.log(`[Reconnect] ⏰ ${DISCONNECT_GRACE_MS / 1000}秒経過・タイムアウト脱落 [${roomId}] ${pName}(${droppedPlayerId})`)
+  if (reason === 'surrendered') {
+    console.log(`[Phase] 🏳️ 降参受理 [${roomId}] ${pName}(${eliminatedPlayerId}) phase=${currentRoom.gameState}`)
+  } else {
+    console.log(`[Reconnect] ⏰ ${DISCONNECT_GRACE_MS / 1000}秒経過・タイムアウト脱落 [${roomId}] ${pName}(${eliminatedPlayerId})`)
+  }
 
   latestState.status = 'dropped'
   latestState.selectedAction = null
   latestState.selectedCall = null
+  currentRoom.rematchRequests.delete(eliminatedPlayerId)
 
-  if (!currentRoom.rankings.some((r) => r.playerId === droppedPlayerId)) {
+  if (!currentRoom.rankings.some((r) => r.playerId === eliminatedPlayerId)) {
     currentRoom.rankings.push({
-      playerId: droppedPlayerId,
+      playerId: eliminatedPlayerId,
       playerName: pName,
       rank: 999,
-      reason: 'dropped',
+      reason,
     })
   }
 
@@ -887,26 +1015,25 @@ function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) 
         survivorState.status = 'finished'
       }
       if (!currentRoom.rankings.some((r) => r.playerId === survivorId)) {
-        // 先に上がったクリア勢の直後（または1位）に配置し、dropped より上位にする
-        const firstDropIdx = currentRoom.rankings.findIndex((r) => r.reason === 'dropped')
+        const firstElimIdx = currentRoom.rankings.findIndex((r) => r.reason !== 'finished')
         const survivorEntry: RankEntry = {
           playerId: survivorId,
           playerName: survivorState?.playerName || 'プレイヤー',
           rank: 1,
           reason: 'finished',
         }
-        if (firstDropIdx === -1) {
+        if (firstElimIdx === -1) {
           currentRoom.rankings.push(survivorEntry)
         } else {
-          currentRoom.rankings.splice(firstDropIdx, 0, survivorEntry)
+          currentRoom.rankings.splice(firstElimIdx, 0, survivorEntry)
         }
       }
     }
 
-    // finished を上位、dropped を下位として順位を再採番
+    // finished を上位、dropped / surrendered を下位として順位を再採番
     const finishedEntries = currentRoom.rankings.filter((r) => r.reason === 'finished')
-    const droppedEntries = currentRoom.rankings.filter((r) => r.reason === 'dropped')
-    currentRoom.rankings = [...finishedEntries, ...droppedEntries].map((r, idx) => ({
+    const eliminatedEntries = currentRoom.rankings.filter((r) => r.reason !== 'finished')
+    currentRoom.rankings = [...finishedEntries, ...eliminatedEntries].map((r, idx) => ({
       ...r,
       rank: idx + 1,
     }))
@@ -919,12 +1046,28 @@ function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) 
 
     clearRoomTimers(currentRoom)
     currentRoom.turnNumber += 1
-    transitionRoomPhase(currentRoom, 'game_over', 'player_dropped_timeout')
+    transitionRoomPhase(
+      currentRoom,
+      'game_over',
+      reason === 'surrendered' ? 'player_surrendered' : 'player_dropped_timeout'
+    )
+    triggerMatchSave(currentRoom)
+
+    const dropMsg =
+      reason === 'surrendered'
+        ? `${pName} が降参しました。`
+        : `${pName} がタイムアウトにより脱落しました。`
+
+    const gameOverMsg =
+      reason === 'surrendered'
+        ? `${pName} が降参したため、試合が終了しました。`
+        : `${pName} の接続が切れたため、試合が終了しました。`
 
     io.to(roomId).emit('player_dropped', {
-      playerId: droppedPlayerId,
+      playerId: eliminatedPlayerId,
       playerName: pName,
-      message: `${pName} がタイムアウトにより脱落しました。`,
+      reason,
+      message: dropMsg,
       playerStates: clonePlayerStatesForSync(currentRoom, undefined, false, now),
       disconnectedPlayers: [],
       currentTurnPlayerId: currentRoom.currentTurnPlayerId,
@@ -934,24 +1077,56 @@ function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) 
 
     io.to(roomId).emit('game_over_result', {
       roomId,
+      reason,
+      surrenderedByPlayerId: reason === 'surrendered' ? eliminatedPlayerId : null,
+      surrenderedByPlayerName: reason === 'surrendered' ? pName : null,
       rankings: currentRoom.rankings.map((r) => ({ ...r })),
       scores: getScoresObject(currentRoom.scores),
       playerStates: clonePlayerStatesForSync(currentRoom, undefined, false, now),
-      message: `${pName} の接続が切れたため、試合が終了しました。`,
+      message: gameOverMsg,
       serverTime: now,
     })
     return
   }
 
   // 3〜4人戦でまだ2人以上アクティブが残っている場合
-  if (currentRoom.turnOrder[currentRoom.currentTurnIndex] === droppedPlayerId || currentRoom.currentTurnPlayerId === droppedPlayerId) {
-    currentRoom.currentTurnPlayerId = getNextTurnPlayerId(currentRoom)
+  let parentSwitchedAndReset = false
+  if (
+    currentRoom.gameState === 'playing' &&
+    (currentRoom.turnOrder[currentRoom.currentTurnIndex] === eliminatedPlayerId ||
+      currentRoom.currentTurnPlayerId === eliminatedPlayerId)
+  ) {
+    const nextParentId = getNextTurnPlayerId(currentRoom)
+    currentRoom.currentTurnPlayerId = nextParentId
+    const nextParentState = currentRoom.playerStates.get(nextParentId)
+    // 次の親が「子」として既に指だけ提出済み（コール未選択）だった場合は再入力できるようリセット
+    if (nextParentState && nextParentState.selectedAction !== null && nextParentState.selectedCall === null) {
+      nextParentState.selectedAction = null
+      parentSwitchedAndReset = true
+    }
   }
 
+  // 降参本人はルームから離脱させ、即座に離脱完了を通知（以降 check_active_room でも戻されない）
+  if (reason === 'surrendered' && surrenderingSocket) {
+    latestState.isOnline = false
+    surrenderingSocket.leave(roomId)
+    surrenderingSocket.emit('surrender_confirmed', {
+      roomId,
+      playerId: eliminatedPlayerId,
+      message: '降参して対戦から退出しました。',
+    })
+  }
+
+  const dropMsg =
+    reason === 'surrendered'
+      ? `${pName} が降参して退出しました。`
+      : `${pName} がタイムアウトにより脱落しました。`
+
   io.to(roomId).emit('player_dropped', {
-    playerId: droppedPlayerId,
+    playerId: eliminatedPlayerId,
     playerName: pName,
-    message: `${pName} がタイムアウトにより脱落しました。`,
+    reason,
+    message: dropMsg,
     playerStates: clonePlayerStatesForSync(currentRoom, undefined, false, now),
     disconnectedPlayers: getDisconnectedPlayersInfo(currentRoom, now),
     currentTurnPlayerId: currentRoom.currentTurnPlayerId,
@@ -959,12 +1134,30 @@ function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) 
     serverTime: now,
   })
 
-  // 脱落により残りのアクティブプレイヤー全員の入力が既に揃っていた場合のデッドロック防止
+  // 親交代で新親の入力をリセットした場合は、残存メンバーへ最新ルーム状態を同期
+  if (parentSwitchedAndReset) {
+    currentRoom.playerStates.forEach((ps) => {
+      if (ps.playerId !== eliminatedPlayerId && ps.isOnline) {
+        const targetSocket = io.sockets.sockets.get(ps.socketId)
+        if (targetSocket) {
+          sendRoomSync(targetSocket, currentRoom, ps.playerId, 'parent_switched_sync')
+        }
+      }
+    })
+    return
+  }
+
+  // 脱落・降参により残りのアクティブプレイヤー全員の入力が既に揃っていた場合のデッドロック防止
   if (currentRoom.gameState === 'deciding_turn') {
     checkAndFinalizeTurnPreference(currentRoom)
   } else if (currentRoom.gameState === 'playing') {
     checkAndResolveTurn(currentRoom)
   }
+}
+
+// タイムアウトによる確実な脱落処理
+function handlePlayerDisconnectTimeout(roomId: string, droppedPlayerId: string) {
+  eliminatePlayerFromMatch(roomId, droppedPlayerId, 'dropped')
 }
 
 // プレイヤー退出・切断処理
@@ -1082,7 +1275,9 @@ io.on('connection', (socket) => {
     const playerName = sanitizePlayerName(data?.playerName)
 
     if (!queue1v1.some((e) => e.socketId === socket.id)) {
-      queue1v1.push({ socketId: socket.id, playerId, playerName })
+      const entry: QueueEntry = { socketId: socket.id, playerId, playerName }
+      queue1v1.push(entry)
+      void hydrateQueueEntryProfile(entry)
       console.log(`[Socket.io] 👥 1v1キュー追加: ${playerName} (${playerId}) (現在待ち: ${queue1v1.length}人)`)
     }
     broadcastQueueStatus('random_1v1', queue1v1.length, 2)
@@ -1102,7 +1297,9 @@ io.on('connection', (socket) => {
     const playerName = sanitizePlayerName(data?.playerName)
 
     if (!queue4p.some((e) => e.socketId === socket.id)) {
-      queue4p.push({ socketId: socket.id, playerId, playerName })
+      const entry: QueueEntry = { socketId: socket.id, playerId, playerName }
+      queue4p.push(entry)
+      void hydrateQueueEntryProfile(entry)
       console.log(`[Socket.io] 👥 4pキュー追加: ${playerName} (${playerId}) (現在待ち: ${queue4p.length}人)`)
     }
     broadcastQueueStatus('random_4p', queue4p.length, 4)
@@ -1161,12 +1358,18 @@ io.on('connection', (socket) => {
             preference: null,
             status: 'active',
             isOnline: true,
+            callsMade: 0,
+            callsHit: 0,
+            avatar: DEFAULT_AVATAR,
+            themeColor: DEFAULT_THEME_COLOR,
+            title: DEFAULT_TITLE,
           },
         ],
       ]),
       rematchRequests: new Set(),
       scores: new Map([[playerId, 0]]),
       rankings: [],
+      matchSaved: false,
       disconnectTimers: new Map(),
       disconnectDeadlines: new Map(),
       privateHostId: playerId,
@@ -1174,6 +1377,7 @@ io.on('connection', (socket) => {
 
     rooms.set(roomId, room)
     socket.join(roomId)
+    void hydratePlayerProfileInRoom(roomId, playerId)
     console.log(`[Socket.io] 🏠 プライベート合言葉ルーム作成: ${roomId} (ホスト: ${playerName} / ${playerId})`)
 
     socket.emit('room_created', {
@@ -1242,10 +1446,16 @@ io.on('connection', (socket) => {
       preference: null,
       status: 'active',
       isOnline: true,
+      callsMade: 0,
+      callsHit: 0,
+      avatar: DEFAULT_AVATAR,
+      themeColor: DEFAULT_THEME_COLOR,
+      title: DEFAULT_TITLE,
     })
     if (!room.scores.has(playerId)) {
       room.scores.set(playerId, 0)
     }
+    void hydratePlayerProfileInRoom(roomId, playerId)
 
     console.log(`[Socket.io] 🤝 プライベート合言葉ルーム参加: ${roomId} (参加者: ${playerName} / ${playerId}, 合計: ${room.players.length}人)`)
 
@@ -1549,6 +1759,7 @@ io.on('connection', (socket) => {
     if (room.rematchRequests.size >= room.players.length && room.players.length >= 2) {
       room.rematchRequests.clear()
       room.rankings = []
+      room.matchSaved = false
       clearRoomTimers(room)
 
       room.turnOrder = [...room.players].sort(() => Math.random() - 0.5)
@@ -1562,6 +1773,8 @@ io.on('connection', (socket) => {
         ps.selectedCall = null
         ps.preference = null
         ps.status = 'active'
+        ps.callsMade = 0
+        ps.callsHit = 0
       })
 
       transitionRoomPhase(room, 'playing', 'rematch_started')
@@ -1582,6 +1795,43 @@ io.on('connection', (socket) => {
       socket.to(room.id).emit('rematch_waiting', { requesterPlayerId: targetPlayerId })
       sendRoomSync(socket, room, targetPlayerId, 'rematch_requested')
     }
+  })
+
+  // 降参リクエスト (deciding_turn / playing 中)
+  socket.on('surrender_match', (data?: { roomId?: string; playerId?: string }) => {
+    const { room, pState } = findRoomAndPlayer(socket, data?.roomId, data?.playerId)
+
+    if (!room || !pState) {
+      socket.emit('surrender_confirmed', {
+        roomId: data?.roomId || '',
+        playerId: data?.playerId || '',
+        message: '部屋はすでに終了しています。',
+      })
+      return
+    }
+
+    if (room.gameState === 'game_over') {
+      sendRoomSync(socket, room, pState.playerId, 'phase_mismatch_repair')
+      return
+    }
+
+    if (room.gameState === 'waiting' || pState.status !== 'active') {
+      socket.leave(room.id)
+      socket.emit('surrender_confirmed', {
+        roomId: room.id,
+        playerId: pState.playerId,
+        message: '対戦から退出しました。',
+      })
+      return
+    }
+
+    // 最新のソケットを確実にルームへ参加させたうえで即座に降参処理（2人戦なら game_over_result が届く）
+    pState.socketId = socket.id
+    if (!socket.rooms.has(room.id)) {
+      socket.join(room.id)
+    }
+
+    eliminatePlayerFromMatch(room.id, pState.playerId, 'surrendered', socket)
   })
 
   // 切断時の処理

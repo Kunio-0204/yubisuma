@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { Swords, Users, Key, X, Loader2 } from 'lucide-react'
 import { socket } from '../lib/socket'
-import { getPlayerId, getPlayerName, setCurrentRoomId } from '../lib/player'
+import { ensureAuthenticatedSession } from '../lib/api'
+import { getPlayerId, getPlayerName, getUserId, setCurrentRoomId } from '../lib/player'
 
 function OnlineModeScreen() {
   const navigate = useNavigate()
@@ -61,10 +62,17 @@ function OnlineModeScreen() {
     }
   }, [queuingMode, navigate, location.search])
 
-  const handleStartQueue = (mode) => {
+  const handleStartQueue = async (mode) => {
     isMatchedRef.current = false
+    queuingModeRef.current = mode
     setQueuingMode(mode)
     setQueueStatus({ current: 1, target: mode === '1v1' ? 2 : 4 })
+
+    if (!getUserId()) {
+      await ensureAuthenticatedSession().catch(() => null)
+      if (queuingModeRef.current !== mode || isMatchedRef.current) return
+    }
+
     const payload = { playerId: getPlayerId(), playerName: getPlayerName() }
     if (mode === '1v1') {
       socket.emit('join_queue_1v1', payload)

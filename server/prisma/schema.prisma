@@ -13,22 +13,26 @@ datasource db {
 }
 
 model User {
-  id            String             @id
-  name          String             @default("プレイヤー1")
-  avatar        String             @default("hand_blue")
-  themeColor    String             @default("#3b82f6")
-  title         String             @default("ルーキー")
-  comment       String             @default("よろしくお願いします！")
-  totalMatches  Int                @default(0)
-  wins          Int                @default(0)
-  totalCalls    Int                @default(0)
-  hitCalls      Int                @default(0)
-  currentStreak Int                @default(0)
-  bestStreak    Int                @default(0)
-  rating        Int                @default(1000)
-  createdAt     DateTime           @default(now())
-  updatedAt     DateTime           @updatedAt
-  participants  MatchParticipant[]
+  id              String             @id
+  loginId         String?            @unique
+  passwordHash    String?
+  authToken       String?            @unique
+  name            String             @default("プレイヤー1")
+  avatar          String             @default("hand_blue")
+  themeColor      String             @default("#3b82f6")
+  title           String             @default("ルーキー")
+  comment         String             @default("よろしくお願いします！")
+  backgroundTheme String             @default("classroom")
+  totalMatches    Int                @default(0)
+  wins            Int                @default(0)
+  totalCalls      Int                @default(0)
+  hitCalls        Int                @default(0)
+  currentStreak   Int                @default(0)
+  bestStreak      Int                @default(0)
+  rating          Int                @default(1000)
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  participants    MatchParticipant[]
 }
 
 model Match {
@@ -44,7 +48,7 @@ model MatchParticipant {
   matchId   String
   userId    String
   rank      Int
-  reason    String
+  reason    String // "finished" | "dropped" | "surrendered"
   callsMade Int    @default(0)
   callsHit  Int    @default(0)
 

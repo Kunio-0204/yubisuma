@@ -24,6 +24,8 @@ function ResultScreen({ state, onRestart }) {
 
   const myRankEntry = rankings.find((r) => r.playerId === myPlayerId)
   const isMyWin = myRankEntry ? myRankEntry.rank === 1 : state.winner === 'player'
+  const isMySurrender = myRankEntry?.reason === 'surrendered'
+  const hasOpponentSurrender = rankings.some((r) => r.playerId !== myPlayerId && r.reason === 'surrendered')
 
   const resolveDisplayName = (entry) => {
     if (entry.playerName) return entry.playerName
@@ -32,14 +34,24 @@ function ResultScreen({ state, onRestart }) {
     return 'プレイヤー'
   }
 
+  const resolveReasonLabel = (reason) => {
+    if (reason === 'finished') return 'クリア'
+    if (reason === 'surrendered') return '降参'
+    return '脱落'
+  }
+
   return (
     <div className="screen clear-screen">
       <h1 className={`clear-title ${isMyWin ? 'text-win' : 'text-lose'}`}>
-        {isMyWin ? 'VICTORY! 🎉' : `第 ${myRankEntry?.rank || rankings.length || 2} 位`}
+        {isMyWin ? 'VICTORY! 🎉' : isMySurrender ? '降参しました' : `第 ${myRankEntry?.rank || rankings.length || 2} 位`}
       </h1>
       <p className="clear-message">
         {isMyWin
-          ? 'お見事！ 見事1位で生き残りました！'
+          ? hasOpponentSurrender
+            ? '対戦相手が降参したため勝利しました！'
+            : 'お見事！ 見事1位で生き残りました！'
+          : isMySurrender
+          ? '降参により試合を終了しました。'
           : 'お疲れ様でした！ 次のバトルでリベンジしよう！'}
       </p>
 
@@ -62,7 +74,7 @@ function ResultScreen({ state, onRestart }) {
                     </span>
                   </div>
                   <span className="rank-reason">
-                    {entry.reason === 'finished' ? 'クリア' : '脱落'}
+                    {resolveReasonLabel(entry.reason)}
                   </span>
                 </li>
               )
